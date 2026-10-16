@@ -8,7 +8,8 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localdev}
     ports:
-      - "3307:3306"
+      # Host ports bind to 127.0.0.1: reachable for local tools, not from the network
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3307}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./docker/mysql-init.sql:/docker-entrypoint-initdb.d/mysql-init.sql:ro
@@ -24,7 +25,7 @@ services:
     container_name: air-altura-redis
     restart: unless-stopped
     ports:
-      - "6380:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -38,8 +39,8 @@ services:
     container_name: air-altura-rabbitmq
     restart: unless-stopped
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:${RABBITMQ_HOST_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_UI_HOST_PORT:-15672}:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -110,7 +111,8 @@ services:
       WAIT_FOR: mysql:3306,redis:6379,rabbitmq:5672
       START_CMD: npm start
     ports:
-      - "3000:3000"
+      # Localhost only: the gateway is the way in. Published for diagnose.sh and tests.
+      - "127.0.0.1:${FLIGHTS_HOST_PORT:-3000}:3000"
     healthcheck:
       test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(3000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
       interval: 10s
@@ -150,7 +152,8 @@ services:
       MIGRATE_CMD: npx sequelize-cli db:migrate --config src/config/config.js --migrations-path src/migrations --env development
       START_CMD: npm start
     ports:
-      - "4000:4000"
+      # Localhost only: the gateway is the way in. Published for diagnose.sh and tests.
+      - "127.0.0.1:${BOOKING_HOST_PORT:-4000}:4000"
     healthcheck:
       test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(4000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
       interval: 10s
@@ -196,7 +199,7 @@ services:
       MIGRATE_CMD: npx sequelize-cli db:migrate --config src/config/database-config.js --migrations-path src/migrations --env development
       START_CMD: npm start
     ports:
-      - "5000:5000"
+      - "${GATEWAY_HOST_PORT:-5000}:5000"
     healthcheck:
       test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(5000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
       interval: 10s
@@ -234,7 +237,7 @@ services:
       api-gateway:
         condition: service_healthy
     ports:
-      - "5173:80"
+      - "${FRONTEND_HOST_PORT:-5173}:80"
 
 volumes:
   mysql_data:
