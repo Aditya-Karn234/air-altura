@@ -1,7 +1,9 @@
 const jwt = require('jsonwebtoken');
 const { StatusCodes } = require('http-status-codes');
 const redis = require('../config/redis-config');
-const { JWT_SECRET } = require('../config/server-config');
+const logger = require('../config/logger-config');
+const { JWT_SECRET, INTERNAL_SERVICE_SECRET } = require('../config/server-config');
+const { setSignedIdentity } = require('../utils/identity');
 
 async function authenticate(req, res, next) {
     try {
@@ -17,14 +19,15 @@ async function authenticate(req, res, next) {
             if (blacklisted) {
                 return res.status(StatusCodes.UNAUTHORIZED).json({ message: 'Token has been invalidated' });
             }
-        } catch {
-            // Redis down — skip blacklist check, fail open
+        } catch (err) {
+            // Redis down — skip the blacklist check (fail open) so bookings keep working.
+            // A logged-out token stays usable until it expires; log it so the outage is visible.
+            logger.warn('Token blacklist unavailable, skipping logout check', { err });
         }
 
         const decoded = jwt.verify(token, JWT_SECRET);
-        // Forward userId to downstream services via header
-        req.headers['x-user-id']    = String(decoded.id);
-        req.headers['x-user-email'] = decoded.email;
+        // Forward the verified identity, signed, so services can tell it came from the gateway
+        setSignedIdentity(req, INTERNAL_SERVICE_SECRET, { userId: decoded.id, email: decoded.email });
         next();
     } catch (err) {
         if (err.name === 'TokenExpiredError') {

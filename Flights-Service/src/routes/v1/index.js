@@ -12,7 +12,11 @@ const airplaneRoutes = require('./airplane-routes')
 const cityRoutes = require('./city-routes.js')
 const airportRoutes = require('./airport-routes.js')
 const flightRoutes = require('./flight-routes.js')
+const { requireInternalAuth } = require('../../middlewares/internal-auth');
 const router = express.Router();
+
+// Reads are public; every write needs the internal secret (services and operators only)
+router.use(requireInternalAuth);
 
 router.use('/airplanes', airplaneRoutes);
 router.use('/cities', cityRoutes);

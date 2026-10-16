@@ -6,6 +6,15 @@ const { sequelize } = require('./models');
 const { requestLogger } = require('./middlewares/request-logger');
 const apiRoutes = require('./routes');
 
+// Without the shared secret the gateway can't sign identities, and every booking request would
+// be rejected downstream. Fail at startup instead of at the first request.
+for (const name of ['JWT_SECRET', 'INTERNAL_SERVICE_SECRET']) {
+    if (!process.env[name]) {
+        logger.error(`${name} is not set; refusing to start`);
+        process.exit(1);
+    }
+}
+
 const app = express();
 
 // ALLOWED_ORIGIN: set to your Vercel URL in production (e.g. https://air-altura.vercel.app)

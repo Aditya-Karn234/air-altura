@@ -11,12 +11,14 @@ const express = require('express');
 
 
 const bookingRoutes = require('./booking');
+const { verifyIdentity } = require('../../middlewares');
 const router = express.Router()
 
 
 
 
-router.use('/booking', bookingRoutes);
+// Every booking route acts for the user in x-user-id, so it must carry the gateway's signature
+router.use('/booking', verifyIdentity, bookingRoutes);
 
  
 module.exports = router;

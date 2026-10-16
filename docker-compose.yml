@@ -3,10 +3,10 @@ services:
     image: mysql:8.4
     container_name: air-altura-mysql
     restart: unless-stopped
+    # MYSQL_ROOT_PASSWORD comes from .env.docker. (A ${VAR:-default} here would override
+    # the file: compose fills those from the shell, not from env_file.)
     env_file:
       - .env.docker
-    environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localdev}
     ports:
       # Host ports bind to 127.0.0.1: reachable for local tools, not from the network
       - "127.0.0.1:${MYSQL_HOST_PORT:-3307}:3306"
@@ -19,6 +19,21 @@ services:
       timeout: 5s
       retries: 20
       start_period: 30s
+
+  # One MySQL user per service, allowed only on its own database. Runs on every `up`, so it
+  # also upgrades an existing volume. Passwords come from .env.docker.
+  db-users:
+    image: mysql:8.4
+    container_name: air-altura-db-users
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    env_file:
+      - .env.docker
+    volumes:
+      - ./docker/create-db-users.sh:/create-db-users.sh:ro
+    entrypoint: ["sh", "/create-db-users.sh"]
 
   redis:
     image: redis:7-alpine
@@ -58,6 +73,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      db-users:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       rabbitmq:
@@ -69,8 +86,7 @@ services:
       PORT: 3000
       DB_HOST: mysql
       DB_PORT: 3306
-      DB_USER: root
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localdev}
+      DB_USER: flights_svc            # password: FLIGHTS_DB_PASSWORD in .env.docker
       DB_NAME: FLIGHTS
       DB_DIALECT: mysql
       REDIS_URL: redis://redis:6379
@@ -89,6 +105,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      db-users:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       rabbitmq:
@@ -102,8 +120,7 @@ services:
       PORT: 3000
       DB_HOST: mysql
       DB_PORT: 3306
-      DB_USER: root
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localdev}
+      DB_USER: flights_svc            # password: FLIGHTS_DB_PASSWORD in .env.docker
       DB_NAME: FLIGHTS
       DB_DIALECT: mysql
       REDIS_URL: redis://redis:6379
@@ -128,6 +145,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      db-users:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       rabbitmq:
@@ -142,8 +161,7 @@ services:
       FLIGHT_SERVICE: http://flights-service:3000
       DB_HOST: mysql
       DB_PORT: 3306
-      DB_USER: root
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localdev}
+      DB_USER: booking_svc            # password: BOOKING_DB_PASSWORD in .env.docker
       DB_NAME: bookings_db
       DB_DIALECT: mysql
       REDIS_URL: redis://redis:6379
@@ -169,6 +187,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      db-users:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       rabbitmq:
@@ -184,16 +204,12 @@ services:
       PORT: 5000
       DB_HOST: mysql
       DB_PORT: 3306
-      DB_USER: root
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localdev}
+      DB_USER: auth_svc               # password: AUTH_DB_PASSWORD in .env.docker
       DB_NAME: auth_db
       DB_DIALECT: mysql
-      JWT_SECRET: ${JWT_SECRET:-localdevsecret}
-      JWT_EXPIRY: ${JWT_EXPIRY:-24h}
       FLIGHTS_SERVICE: http://flights-service:3000
       BOOKING_SERVICE: http://booking-service:4000
       REDIS_URL: redis://redis:6379
-      SALT_ROUNDS: ${SALT_ROUNDS:-10}
       ALLOWED_ORIGIN: http://localhost:5173
       WAIT_FOR: mysql:3306,redis:6379,rabbitmq:5672,flights-service:3000,booking-service:4000
       MIGRATE_CMD: npx sequelize-cli db:migrate --config src/config/database-config.js --migrations-path src/migrations --env development
@@ -219,8 +235,6 @@ services:
       - .env.docker
     environment:
       NODE_ENV: development
-      RESEND_API_KEY: ${RESEND_API_KEY:-re_placeholder}
-      FROM_EMAIL: ${FROM_EMAIL:-onboarding@resend.dev}
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       WAIT_FOR: rabbitmq:5672
       START_CMD: npm start

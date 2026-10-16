@@ -4,8 +4,9 @@ dotenv.config();
 module.exports = {
     PORT: process.env.PORT || 5000,
     DB_HOST: process.env.DB_HOST,
+    DB_PORT: parseInt(process.env.DB_PORT) || 3306,
     DB_USER: process.env.DB_USER,
-    DB_PASSWORD: process.env.DB_PASSWORD,
+    DB_PASSWORD: (process.env.AUTH_DB_PASSWORD || process.env.DB_PASSWORD),
     DB_NAME: process.env.DB_NAME,
     DB_DIALECT: process.env.DB_DIALECT || 'mysql',
     JWT_SECRET: process.env.JWT_SECRET,
@@ -15,4 +16,6 @@ module.exports = {
     REDIS_HOST: process.env.REDIS_HOST || 'localhost',
     REDIS_PORT: parseInt(process.env.REDIS_PORT) || 6379,
     SALT_ROUNDS: parseInt(process.env.SALT_ROUNDS) || 10,
+    // Shared only with the services: signs forwarded identity headers (see utils/identity)
+    INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET,
 };

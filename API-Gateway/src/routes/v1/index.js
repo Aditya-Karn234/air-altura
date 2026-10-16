@@ -5,10 +5,25 @@ const { rateLimiter } = require('../../middlewares/rate-limiter');
 const authRouter = require('./auth-router');
 const { FLIGHTS_SERVICE, BOOKING_SERVICE } = require('../../config/server-config');
 const logger = require('../../config/logger-config');
+const { stripIdentityHeaders } = require('../../utils/identity');
 
 const router = Router();
 
+// Clients never get to set identity headers; only authenticate() adds them, signed
+router.use(stripIdentityHeaders);
+
 router.use('/auth', authRouter);
+
+// Flights data is public to read and changed only service-to-service (seat reservations from
+// the Booking Service) or by an operator on the internal network. Before this, POST/PATCH/DELETE
+// went through unauthenticated — anyone could change seat counts or delete a city, which
+// cascades to every flight touching it.
+const READ_METHODS = new Set(['GET', 'HEAD']);
+function readOnly(req, res, next) {
+    if (READ_METHODS.has(req.method)) return next();
+    res.set('Allow', 'GET, HEAD');
+    return res.status(405).json({ message: 'Method not allowed' });
+}
 
 // Express strips the mounted prefix from req.url before the proxy sees it.
 // Reuse the original incoming path so downstream services receive the versioned route.
@@ -36,10 +51,10 @@ const flightsProxy = createProxyMiddleware({
     ...logProxyErrors(FLIGHTS_SERVICE),
 });
 
-router.use('/flights', rateLimiter, flightsProxy);
-router.use('/airplanes', rateLimiter, flightsProxy);
-router.use('/airports', rateLimiter, flightsProxy);
-router.use('/cities', rateLimiter, flightsProxy);
+router.use('/flights', readOnly, rateLimiter, flightsProxy);
+router.use('/airplanes', readOnly, rateLimiter, flightsProxy);
+router.use('/airports', readOnly, rateLimiter, flightsProxy);
+router.use('/cities', readOnly, rateLimiter, flightsProxy);
 
 const bookingProxy = createProxyMiddleware({
     target: BOOKING_SERVICE,

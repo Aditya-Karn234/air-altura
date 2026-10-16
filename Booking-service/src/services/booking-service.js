@@ -46,6 +46,8 @@ const flightClient = axios.create({ baseURL: ServerConfig.FLIGHT_SERVICE, timeou
 flightClient.interceptors.request.use((config) => {
     const requestId = getRequestId();
     if (requestId) config.headers[REQUEST_ID_HEADER] = requestId;
+    // Writes to the Flights Service (seat reservations) are internal-only
+    if (process.env.INTERNAL_SERVICE_SECRET) config.headers['x-internal-auth'] = process.env.INTERNAL_SERVICE_SECRET;
     return config;
 });
 
