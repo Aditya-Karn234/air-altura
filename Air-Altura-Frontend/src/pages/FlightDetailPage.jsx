@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { Plane, Clock, Users, Armchair, CircleDot, Circle } from 'lucide-react';
 import { AIRPORT_MAP } from '../constants/airports';
-import api from '../api';
+import api, { apiErrorMessage } from '../api';
 
 const CLASS_LABELS = {
   'economy':         'Economy',
@@ -166,7 +166,7 @@ export default function FlightDetailPage() {
         const { data } = await api.get(`/flights/${id}`);
         setFlight(data.data);
       } catch (err) {
-        setError(err.response?.data?.message || 'Could not load flight details.');
+        setError(apiErrorMessage(err, 'Could not load flight details.'));
       } finally {
         setLoading(false);
       }

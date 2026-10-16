@@ -15,6 +15,7 @@
 const http = require('node:http');
 const { RabbitMQ, Logger } = require('./config');
 const { subscribeBookingConfirmed } = require('./subscribers/booking-confirmed');
+const Metrics = require('./utils/metrics');
 
 const HEALTH_PORT = parseInt(process.env.HEALTH_PORT) || 9100;
 const SHUTDOWN_TIMEOUT_MS = parseInt(process.env.SHUTDOWN_TIMEOUT_MS) || 10000;
@@ -34,7 +35,11 @@ const healthServer = http.createServer((req, res) => {
     return reply(404, { message: 'Not found' });
 });
 
+Metrics.setCollector('rabbitmq_connected', () => (RabbitMQ.isConnected() ? 1 : 0));
+let metricsServer;
+
 async function start() {
+    metricsServer = Metrics.startMetricsServer();
     healthServer.listen(HEALTH_PORT, () => Logger.info('Health endpoint listening', { port: HEALTH_PORT }));
 
     // Register the consumer first: it is attached whenever a channel exists, so a broker that
@@ -59,6 +64,7 @@ function shutdown(signal) {
     }, SHUTDOWN_TIMEOUT_MS).unref();
 
     healthServer.close();
+    metricsServer?.close();
     RabbitMQ.closeRabbitMQ().finally(() => {
         Logger.info('Shutdown complete');
         process.exit(0);

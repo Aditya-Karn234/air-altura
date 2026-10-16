@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useLocation, useNavigate, Navigate } from 'react-router-dom';
 import { Plane, Users, Armchair, CalendarDays } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import api from '../api';
+import api, { apiErrorMessage } from '../api';
 
 const CLASS_LABELS = {
   'economy':         'Economy',
@@ -64,7 +64,7 @@ export default function BookingPage() {
       const booking = data.data;
       navigate('/payment', { state: { booking, flight, travellers, seatClass, totalCost } });
     } catch (err) {
-      setError(err.response?.data?.message || 'Could not create booking. Please try again.');
+      setError(apiErrorMessage(err, 'Could not create booking. Please try again.'));
     } finally {
       setLoading(false);
     }

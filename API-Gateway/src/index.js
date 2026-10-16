@@ -6,6 +6,7 @@ const redis = require('./config/redis-config');
 const { sequelize } = require('./models');
 const { requestLogger } = require('./middlewares/request-logger');
 const { healthRouter } = require('./utils/health');
+const Metrics = require('./utils/metrics');
 const apiRoutes = require('./routes');
 
 // Without the shared secret the gateway can't sign identities, and every booking request would
@@ -57,6 +58,9 @@ app.use(requestLogger);
 
 app.use('/api', apiRoutes);
 
+// Internal port only (METRICS_PORT, not published): the gateway's public port has no /metrics
+const metricsServer = Metrics.startMetricsServer();
+
 const server = app.listen(PORT, async () => {
     logger.info('API Gateway started', { port: Number(PORT) });
     try {
@@ -82,6 +86,7 @@ function shutdown(signal) {
         process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS).unref();
 
+    metricsServer.close();
     server.close(async () => {
         await sequelize.close().catch(() => {});
         await redis.quit().catch(() => {});

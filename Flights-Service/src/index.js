@@ -6,6 +6,7 @@ const apiRoutes = require('./routes');
 const subscribeSeatRestoration = require('./subscribers/seat-restoration');
 const { requestLogger } = require('./middlewares/request-logger');
 const { healthRouter } = require('./utils/health');
+const Metrics = require('./utils/metrics');
 
 const app = express();
 let shuttingDown = false;
@@ -24,6 +25,15 @@ app.use(express.urlencoded({extended: true}))
 // Picks up the X-Request-Id forwarded by the API Gateway / Booking Service and logs every request
 app.use(requestLogger);
 app.use('/api', apiRoutes)
+
+// Gauges read at scrape time (see utils/metrics and observability/alerts.yml).
+// The CHECK constraint already forbids negative seats; this gauge is the alarm if it ever fails.
+Metrics.setCollector('flightclasses_negative_seats', async () => {
+    const [{ count }] = await db.sequelize.query('SELECT COUNT(*) AS count FROM FlightClasses WHERE totalSeats < 0', { type: db.Sequelize.QueryTypes.SELECT });
+    return Number(count);
+});
+Metrics.setCollector('rabbitmq_connected', () => (RabbitMQ.isConnected() ? 1 : 0));
+const metricsServer = Metrics.startMetricsServer();
 
 const server = app.listen(ServerConfig.PORT, async () => {
     Logger.info('Flights Service started', { port: Number(ServerConfig.PORT) });
@@ -50,6 +60,7 @@ function shutdown(signal) {
         process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS).unref();
 
+    metricsServer.close();
     server.close(async () => {
         await RabbitMQ.closeRabbitMQ();
         await db.sequelize.close().catch(() => {});

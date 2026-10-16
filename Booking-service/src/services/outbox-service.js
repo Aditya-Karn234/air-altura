@@ -28,6 +28,7 @@ const { QueryTypes, Op } = require('sequelize');
 const db = require('../models');
 const { RabbitMQ, Logger } = require('../config');
 const { REQUEST_ID_HEADER, getRequestId, runWithRequestId } = require('../utils/request-context');
+const Metrics = require('../utils/metrics');
 
 const RELAY_INTERVAL_MS = parseInt(process.env.OUTBOX_RELAY_INTERVAL_MS) || 5000;
 const RELAY_GRACE_MS = parseInt(process.env.OUTBOX_RELAY_GRACE_MS) || 5000;
@@ -78,6 +79,7 @@ async function publishNow(event) {
         Logger.info(`Published ${event.queue}`, { outboxId: event.id, bookingId: event.payload?.bookingId });
         return true;
     } catch (err) {
+        Metrics.outboxPublishFailures.inc({ queue: event.queue });
         Logger.warn(`Publish of ${event.queue} deferred to the outbox relay`, {
             outboxId: event.id, bookingId: event.payload?.bookingId, err,
         });
@@ -124,6 +126,7 @@ async function relayPending() {
                     outboxId: event.id, bookingId: event.payload?.bookingId, attempts: event.attempts,
                 }));
             } catch (err) {
+                Metrics.outboxPublishFailures.inc({ queue: event.queue });
                 event.attempts += 1;
                 event.lastError = shortError(err);
                 await event.save({ transaction });
@@ -148,7 +151,12 @@ async function purgeSent() {
     });
 }
 
-// Pending events older than the relay grace period — exposed for health checks and metrics
+// All events not yet confirmed by RabbitMQ (metrics)
+async function countPending() {
+    return OutboxEvent().count({ where: { status: 'pending' } });
+}
+
+// Pending events older than a minute — the relay should have sent them (readiness)
 async function countStalePending() {
     return OutboxEvent().count({
         where: { status: 'pending', createdAt: { [Op.lt]: new Date(Date.now() - 60 * 1000) } },
@@ -187,4 +195,4 @@ function startRelay() {
     return () => clearInterval(timer);
 }
 
-module.exports = { enqueue, publishNow, relayPending, purgeSent, countStalePending, startRelay };
+module.exports = { enqueue, publishNow, relayPending, purgeSent, countPending, countStalePending, startRelay };

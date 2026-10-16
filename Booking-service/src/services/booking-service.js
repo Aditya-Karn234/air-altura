@@ -29,6 +29,7 @@ const AppError = require('../utils/errors/app-error');
 const { StatusCodes } = require('http-status-codes');
 const Outbox = require('./outbox-service');
 const { CircuitBreaker } = require('../utils/circuit-breaker');
+const Metrics = require('../utils/metrics');
 
 // single shared instance of the repository used across all service functions
 const bookingRepository = new BookingRepository()
@@ -59,7 +60,10 @@ const flightBreaker = new CircuitBreaker({
     name: 'Flights Service',
     failureThreshold: parseInt(process.env.FLIGHT_BREAKER_THRESHOLD) || 5,
     resetTimeoutMs: parseInt(process.env.FLIGHT_BREAKER_RESET_MS) || 30000,
-    onStateChange: (state) => Logger.log(state === 'open' ? 'error' : 'info', 'Flights Service circuit breaker', { state }),
+    onStateChange: (state) => {
+        Metrics.flightCircuitOpen.set(state === 'open' ? 1 : 0);
+        Logger.log(state === 'open' ? 'error' : 'info', 'Flights Service circuit breaker', { state });
+    },
 });
 
 function isPositiveInteger(value) {
@@ -177,11 +181,12 @@ async function createBooking(data){
     // Step 4: take the seats
     try {
         await reserveSeats({ bookingId: booking.id, flightId, seats, seatClass });
+        Metrics.bookingsCreated.inc();
         return booking;
     } catch (error) {
         // Step 5: refused, or we can't tell whether the seats were taken — cancel either way
         Logger.warn('Seat reservation failed, cancelling booking', { bookingId: booking.id, err: error });
-        await cancelBooking(booking.id).catch((cancelError) =>
+        await cancelBooking(booking.id, 'reservation_failed').catch((cancelError) =>
             Logger.error('Could not cancel booking after failed reservation; the expiry cron will', {
                 bookingId: booking.id, err: cancelError,
             }));
@@ -221,6 +226,7 @@ async function createBooking(data){
  */
 async function makePayment(data){
     let expired = false;
+    let alreadyBooked = false;
 
     const event = await db.sequelize.transaction(async (transaction) => {
         const booking = await bookingRepository.getForUpdate(data.bookingId, transaction);
@@ -237,6 +243,7 @@ async function makePayment(data){
         if(booking.status === BOOKED){
             // Already paid (e.g. a retry with a new Idempotency-Key): same outcome, no new event
             Logger.info('Payment repeated for an already booked booking', { bookingId: booking.id });
+            alreadyBooked = true;
             return null;
         }
         if(Date.now() - new Date(booking.createdAt).getTime() > PAYMENT_WINDOW_MS){
@@ -255,15 +262,22 @@ async function makePayment(data){
             seatClass: booking.seatClass,
             noOfSeats: booking.noOfSeats
         }, transaction);
+    }).catch((error) => {
+        Metrics.payments.inc({ result: 'rejected' });
+        throw error;
     });
 
     if(expired){
-        await cancelBooking(data.bookingId);
+        Metrics.payments.inc({ result: 'expired' });
+        await cancelBooking(data.bookingId, 'expired');
         throw new AppError('The booking has expired',StatusCodes.BAD_REQUEST);
     }
-    if(event){
-        await Outbox.publishNow(event);
+    if(alreadyBooked){
+        Metrics.payments.inc({ result: 'already_booked' });
+        return;
     }
+    Metrics.payments.inc({ result: 'confirmed' });
+    await Outbox.publishNow(event);
 }
 
 /*
@@ -277,7 +291,7 @@ async function makePayment(data){
  *
  * Returns: true if this call cancelled it, false if it was already cancelled
  */
-async function cancelBooking(bookingId){
+async function cancelBooking(bookingId, reason = 'user'){
     const event = await db.sequelize.transaction(async (transaction) => {
         const booking = await bookingRepository.getForUpdate(bookingId, transaction);
         if(booking.status === CANCELLED) return null;
@@ -287,6 +301,7 @@ async function cancelBooking(bookingId){
     });
 
     if(!event) return false;
+    Metrics.bookingsCancelled.inc({ reason });
     await Outbox.publishNow(event);
     return true;
 }
@@ -312,6 +327,7 @@ async function cancelExpiredBooking(bookingId, cutoff){
     });
 
     if(!event) return false;
+    Metrics.bookingsCancelled.inc({ reason: 'expired' });
     await Outbox.publishNow(event);
     return true;
 }

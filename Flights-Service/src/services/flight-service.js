@@ -6,6 +6,7 @@ const { StatusCodes } = require('http-status-codes');
 const { compareTime } = require('../utils/helpers/datetime-helpers');
 const { Op } = require('sequelize');
 const { Redis } = require('../config');
+const Metrics = require('../utils/metrics');
 const flightRepository = new FlightRepository();
 
 // Search results are cached in Redis.
@@ -201,12 +202,16 @@ async function getAllFlights(filters){
         if (version !== null) {
             try {
                 const cached = await Redis.get(cacheKey);
-                if(cached) return withoutDeparted(JSON.parse(cached));
+                if(cached) {
+                    Metrics.searchCache.inc({ result: 'hit' });
+                    return withoutDeparted(JSON.parse(cached));
+                }
             } catch {
                 // Redis down — fall through to DB
             }
         }
 
+        Metrics.searchCache.inc({ result: version === null ? 'bypass' : 'miss' });
         if (inFlightSearches.has(cacheKey)) return withoutDeparted(await inFlightSearches.get(cacheKey));
 
         const search = (async () => {
@@ -264,9 +269,12 @@ async function getFlight(id){
 async function reserveSeats(data){
     try {
         const result = await flightRepository.reserveSeats(data);
+        Metrics.seatReservations.inc({ result: result.replayed ? 'replayed' : 'reserved' });
         if (!result.replayed) await invalidateRouteCache(data.flightId);
         return result;
     } catch(error) {
+        const byStatus = { 400: 'sold_out', 404: 'not_found', 409: 'conflict' };
+        Metrics.seatReservations.inc({ result: byStatus[error.statusCode] || 'error' });
         if(error instanceof AppError) throw error;
         throw new AppError('Cannot update data of the flight', StatusCodes.INTERNAL_SERVER_ERROR);
     }

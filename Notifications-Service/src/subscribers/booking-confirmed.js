@@ -3,6 +3,7 @@ const { ServerConfig, RabbitMQ, Logger } = require('../config');
 const { REQUEST_ID_HEADER, resolveRequestId, runWithRequestId } = require('../utils/request-context');
 const { retryOrDeadLetter, attemptOf } = require('../utils/message-retry');
 const { RETRY_DELAYS_MS } = require('../utils/retry-delays');
+const Metrics = require('../utils/metrics');
 
 const resend = new Resend(ServerConfig.RESEND_API_KEY);
 
@@ -142,6 +143,7 @@ async function processBookingConfirmed(channel, msg) {
         if (result?.error) throw new EmailSendError(result.error);
 
         Logger.info('Confirmation email sent', { bookingId: payload.bookingId, attempt: attemptOf(msg) });
+        Metrics.emails.inc({ result: 'sent' });
         channel.ack(msg);
     } catch (err) {
         const transient = !(err instanceof InvalidMessageError) && (!(err instanceof EmailSendError) || err.transient);
@@ -154,6 +156,7 @@ async function processBookingConfirmed(channel, msg) {
             permanent: !transient,
             reason: err.code ? `${err.code}: ${message}` : message,
         });
+        Metrics.emails.inc({ result: outcome.action.replace('-', '_') });
         Logger.log(outcome.action === 'retry' ? 'warn' : 'error', `Failed to send confirmation email (${outcome.action})`, {
             bookingId: payload?.bookingId,
             attempt: outcome.attempt,

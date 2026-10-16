@@ -28,6 +28,7 @@ const AppError = require('../utils/errors/app-error');
 const { SEAT_TYPE } = require('../utils/common/enums');
 const { REQUEST_ID_HEADER, resolveRequestId, runWithRequestId } = require('../utils/request-context');
 const { retryOrDeadLetter, attemptOf } = require('../utils/message-retry');
+const Metrics = require('../utils/metrics');
 const { RETRY_DELAYS_MS } = require('../utils/retry-delays');
 
 const QUEUE = 'seat.restoration';
@@ -73,6 +74,7 @@ async function handleSeatRestoration(channel, message) {
             });
 
             const result = await FlightService.releaseSeats(event);
+            Metrics.seatRestorations.inc({ result: result.restored ? 'restored' : 'skipped' });
             if (!result.restored) {
                 Logger.info('Seat restoration skipped', { bookingId, reason: result.reason });
             }
@@ -86,6 +88,7 @@ async function handleSeatRestoration(channel, message) {
                 permanent,
                 reason: error.message,
             });
+            Metrics.seatRestorations.inc({ result: outcome.action.replace('-', '_') });
             const level = outcome.action === 'retry' ? 'warn' : 'error';
             Logger.log(level, `Seat restoration failed (${outcome.action})`, {
                 bookingId: event?.bookingId, attempt: outcome.attempt, target: outcome.target, err: error,

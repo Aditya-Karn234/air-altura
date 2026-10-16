@@ -38,6 +38,7 @@
 const { createHash } = require('node:crypto');
 const { RedisClient, Logger } = require('../config');
 const IdempotencyRepository = require('../repositories/idempotency-repository');
+const Metrics = require('../utils/metrics');
 
 const IN_PROGRESS_LEASE_SECONDS = 60;
 const RESULT_TTL_SECONDS = 86400;
@@ -81,9 +82,11 @@ function idempotency({ required = true } = {}) {
             if (cached) {
                 const stored = JSON.parse(cached);
                 if (stored.requestHash !== requestHash) {
+                    Metrics.idempotency.inc({ outcome: 'mismatch' });
                     return res.status(422).json({ message: 'This Idempotency-Key was already used with a different request' });
                 }
                 Logger.info('Replaying cached idempotent response', { idempotencyKey: key, statusCode: stored.statusCode, source: 'redis' });
+                Metrics.idempotency.inc({ outcome: 'replayed' });
                 return replay(res, stored);
             }
         } catch (error) {
@@ -102,9 +105,13 @@ function idempotency({ required = true } = {}) {
         } catch (error) {
             // Fail closed: without the store we can't promise this request runs once
             Logger.error('Idempotency store unavailable, refusing request', { idempotencyKey: key, err: error });
+            Metrics.idempotency.inc({ outcome: 'store_unavailable' });
             res.set('Retry-After', '5');
             return res.status(503).json({ message: 'Service temporarily unavailable, please retry shortly' });
         }
+
+        if (claim.state !== 'claimed') Metrics.idempotency.inc({ outcome: claim.state === 'completed' ? 'replayed' : claim.state === 'in_progress' ? 'conflict' : 'mismatch' });
+        else Metrics.idempotency.inc({ outcome: 'claimed' });
 
         if (claim.state === 'mismatch') {
             return res.status(422).json({ message: 'This Idempotency-Key was already used with a different request' });

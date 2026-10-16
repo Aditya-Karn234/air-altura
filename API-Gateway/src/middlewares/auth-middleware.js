@@ -4,6 +4,7 @@ const redis = require('../config/redis-config');
 const logger = require('../config/logger-config');
 const { JWT_SECRET, INTERNAL_SERVICE_SECRET } = require('../config/server-config');
 const { setSignedIdentity } = require('../utils/identity');
+const Metrics = require('../utils/metrics');
 
 async function authenticate(req, res, next) {
     try {
@@ -22,6 +23,7 @@ async function authenticate(req, res, next) {
         } catch (err) {
             // Redis down — skip the blacklist check (fail open) so bookings keep working.
             // A logged-out token stays usable until it expires; log it so the outage is visible.
+            Metrics.blacklistUnavailable.inc();
             logger.warn('Token blacklist unavailable, skipping logout check', { err });
         }
 

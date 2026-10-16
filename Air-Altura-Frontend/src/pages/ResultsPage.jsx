@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import SearchWidget from '../components/SearchWidget';
 import { AIRPORT_MAP } from '../constants/airports';
-import api from '../api';
+import api, { apiErrorMessage } from '../api';
 
 const SORT_OPTIONS = [
   { label: 'Price: Low → High',  value: 'price_ASC' },
@@ -89,7 +89,7 @@ export default function ResultsPage() {
       const { data } = await api.get('/flights', { params: { ...params, sort: sortVal } });
       setFlights(data.data || []);
     } catch (err) {
-      setError(err.response?.data?.message || 'Could not load flights. Please try again.');
+      setError(apiErrorMessage(err, 'Could not load flights. Please try again.'));
     } finally {
       setLoading(false);
     }

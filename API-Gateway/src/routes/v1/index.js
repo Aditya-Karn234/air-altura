@@ -6,6 +6,7 @@ const authRouter = require('./auth-router');
 const { FLIGHTS_SERVICE, BOOKING_SERVICE } = require('../../config/server-config');
 const logger = require('../../config/logger-config');
 const { stripIdentityHeaders } = require('../../utils/identity');
+const Metrics = require('../../utils/metrics');
 
 const router = Router();
 
@@ -38,6 +39,7 @@ function logProxyErrors(target) {
     return {
         plugins: [(proxyServer) => {
             proxyServer.on('error', (err, req) => {
+                Metrics.proxyErrors.inc({ target });
                 logger.error('Proxy request failed', { requestId: req?.id, target, path: req?.originalUrl, err });
             });
         }],

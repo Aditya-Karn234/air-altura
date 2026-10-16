@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plane, ChevronDown, ChevronUp, Clock, Users, Armchair, CalendarDays, Hash } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import api from '../api';
+import api, { apiErrorMessage } from '../api';
 
 /* Status palette — vivid, not muted */
 const STATUS_CONFIG = {
@@ -342,8 +342,8 @@ export default function BookingsPage() {
       try {
         const { data } = await api.get('/booking/my-bookings');
         setBookings(data.data || []);
-      } catch {
-        setError('Could not load bookings. Please try again.');
+      } catch (err) {
+        setError(apiErrorMessage(err, 'Could not load bookings. Please try again.'));
       } finally {
         setLoading(false);
       }

@@ -32,7 +32,7 @@ QUEUE_BACKLOG_WARN="${QUEUE_BACKLOG_WARN:-100}"
 STALE_BOOKING_MINUTES="${STALE_BOOKING_MINUTES:-20}"
 
 APP_SERVICES="api-gateway booking-service flights-service notifications-service"
-ALL_SERVICES="mysql redis rabbitmq flights-seeder flights-service booking-service api-gateway notifications-service frontend"
+ALL_SERVICES="mysql db-users redis rabbitmq flights-seeder flights-service booking-service api-gateway notifications-service frontend"
 
 usage() {
     sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'
@@ -141,6 +141,17 @@ check_docker() {
         return 1
     fi
     pass ".env.docker present"
+
+    # Every container reads these from .env.docker; a missing one stops a service at startup
+    local key missing=""
+    for key in MYSQL_ROOT_PASSWORD AUTH_DB_PASSWORD FLIGHTS_DB_PASSWORD BOOKING_DB_PASSWORD INTERNAL_SERVICE_SECRET JWT_SECRET; do
+        grep -q "^${key}=." .env.docker || missing="$missing $key"
+    done
+    if [ -n "$missing" ]; then
+        fail ".env.docker is missing:$missing — copy them from .env.docker.example"
+    else
+        pass ".env.docker has the required settings"
+    fi
 }
 
 check_containers() {
@@ -155,13 +166,14 @@ check_containers() {
         IFS='|' read -r state health restarts exit_code oom started <<EOF
 $(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.StartedAt}}' "$id")
 EOF
-        if [ "$service" = "flights-seeder" ]; then
+        # One-shot setup containers: they should have run once and exited 0
+        if [ "$service" = "flights-seeder" ] || [ "$service" = "db-users" ]; then
             if [ "$state" = "exited" ] && [ "$exit_code" = "0" ]; then
                 pass "$service: completed"
             elif [ "$state" = "running" ]; then
-                warn "$service: still seeding"
+                warn "$service: still running"
             else
-                fail "$service: $state (exit $exit_code) — check: docker compose logs flights-seeder"
+                fail "$service: $state (exit $exit_code) — check: docker compose logs $service"
             fi
             continue
         fi
@@ -197,19 +209,45 @@ http_check() {
     fi
 }
 
+# GET <url>/ready — 200 ready/degraded, 503 not ready. Lists the dependencies reported down.
+ready_check() {
+    local name="$1" url="$2" body code down
+    body="$(curl -s -w '\n%{http_code}' --max-time 10 "$url" 2>/dev/null)"
+    code="${body##*$'\n'}"; body="${body%$'\n'*}"
+    down="$(printf '%s' "$body" | grep -o '"[a-z]*":"down"' | cut -d'"' -f2 | tr '\n' ' ')"
+    if [ "$code" = "000" ] || [ -z "$code" ]; then
+        fail "$name: no response from $url"
+    elif [ "$code" != "200" ]; then
+        fail "$name: not ready (HTTP $code) — down: ${down:-unknown}"
+    elif [ -n "$down" ]; then
+        warn "$name: ready but degraded — down: $down"
+    else
+        pass "$name: ready"
+    fi
+}
+
 check_http() {
     section "HTTP endpoints"
     if ! command -v curl >/dev/null 2>&1; then
         warn "curl not installed — skipping HTTP checks"
         return
     fi
-    http_check "api-gateway (flight search)" "$GATEWAY_URL/api/v1/flights?travellers=1"
-    http_check "flights-service" "$FLIGHTS_URL/api/v1/flights?travellers=1"
-    http_check "booking-service" "$BOOKING_URL/api/v1/booking/my-bookings"
+    http_check "api-gateway (flight search)" "$GATEWAY_URL/api/v1/flights?travellers=1&limit=1"
     http_check "frontend" "$FRONTEND_URL/"
+    ready_check "api-gateway" "$GATEWAY_URL/ready"
+    ready_check "flights-service" "$FLIGHTS_URL/ready"
+    ready_check "booking-service" "$BOOKING_URL/ready"
+    # Notifications only listens inside its container (health port 9100)
+    if container_running notifications-service; then
+        if in_container notifications-service node -e "require('http').get('http://127.0.0.1:9100/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))" >/dev/null 2>&1; then
+            pass "notifications-service: ready"
+        else
+            fail "notifications-service: not ready — no RabbitMQ channel; check: docker compose logs --tail 50 notifications-service"
+        fi
+    fi
 
     # Request IDs are added by the gateway; a missing header means an old image is running
-    if curl -s -D - -o /dev/null --max-time 10 "$GATEWAY_URL/api/v1/flights?travellers=1" 2>/dev/null | grep -qi '^x-request-id:'; then
+    if curl -s -D - -o /dev/null --max-time 10 "$GATEWAY_URL/api/v1/flights?travellers=1&limit=1" 2>/dev/null | grep -qi '^x-request-id:'; then
         pass "api-gateway returns X-Request-Id"
     else
         warn "api-gateway response has no X-Request-Id header — rebuild: docker compose up -d --build api-gateway"
@@ -266,6 +304,29 @@ check_mysql() {
         pass "no stale unpaid bookings"
     fi
 
+    local outbox negative ledger
+    outbox="$(mysql_query "SELECT COUNT(*) FROM bookings_db.OutboxEvents WHERE status = 'pending' AND createdAt < NOW() - INTERVAL 1 MINUTE" 2>/dev/null | tr -d '\r')"
+    if [ -n "$outbox" ] && [ "$outbox" -gt 0 ]; then
+        warn "$outbox event(s) waiting in the outbox for over a minute — seat restorations / emails not delivered; is RabbitMQ up?"
+    elif [ -n "$outbox" ]; then
+        pass "outbox: nothing stuck"
+    fi
+
+    negative="$(mysql_query 'SELECT COUNT(*) FROM FLIGHTS.FlightClasses WHERE totalSeats < 0' 2>/dev/null | tr -d '\r')"
+    if [ -n "$negative" ] && [ "$negative" -gt 0 ]; then
+        fail "$negative cabin(s) with a negative seat count — overbooked"
+    elif [ -n "$negative" ]; then
+        pass "no negative seat counts"
+    fi
+
+    # Seats taken from a cabin must equal the seats its bookings still hold
+    ledger="$(mysql_query "SELECT COUNT(*) FROM FLIGHTS.FlightClasses fc JOIN (SELECT flightId, seatClass, SUM(CASE WHEN status = 'held' THEN seats ELSE 0 END) AS held FROM FLIGHTS.SeatReservations GROUP BY flightId, seatClass) r ON r.flightId = fc.flightId AND r.seatClass = fc.seatClass WHERE fc.capacity - fc.totalSeats <> r.held" 2>/dev/null | tr -d '\r')"
+    if [ -n "$ledger" ] && [ "$ledger" -gt 0 ]; then
+        warn "$ledger cabin(s) where capacity - available != seats held by bookings — seats leaked or restored twice"
+    elif [ -n "$ledger" ]; then
+        pass "seat ledger balances"
+    fi
+
     local threads max
     threads="$(mysql_query "SHOW STATUS LIKE 'Threads_connected'" 2>/dev/null | tr -d '\r' | awk '{ print $2 }')"
     max="$(mysql_query 'SELECT @@max_connections' 2>/dev/null | tr -d '\r')"
@@ -319,7 +380,7 @@ check_redis() {
     fi
 
     local pattern label count
-    for pair in 'idempotency:*|idempotency records' 'blacklist:*|revoked tokens' 'flights:search:*|cached flight searches' 'rl:*|rate-limit counters'; do
+    for pair in 'idempotency:*|cached idempotent responses' 'blacklist:*|revoked tokens' 'flights:search:*|cached flight searches' 'rl:*|rate-limit counters' 'rl-auth:*|login rate-limit counters'; do
         pattern="${pair%%|*}"; label="${pair##*|}"
         count="$(redis_cli --scan --pattern "$pattern" 2>/dev/null | wc -l | tr -d ' ')"
         info "$label: $count"
@@ -368,6 +429,19 @@ EOF
         if [ "$durable" != "true" ]; then
             warn "$queue: not durable — messages are lost if RabbitMQ restarts"
         fi
+    done
+
+    # Messages that failed for good wait in <queue>.dead for a person; retries in <queue>.retry.N
+    local dead retrying
+    for queue in seat.restoration booking.confirmed; do
+        dead="$(printf '%s\n' "$queues" | awk -v q="$queue.dead" '$1 == q { print $3 }')"
+        retrying="$(printf '%s\n' "$queues" | awk -v q="$queue.retry." 'index($1, q) == 1 { n += $3 } END { print n + 0 }')"
+        if [ -n "$dead" ] && [ "$dead" -gt 0 ]; then
+            warn "$queue.dead: $dead message(s) need attention — inspect x-last-error in the RabbitMQ UI"
+        elif [ -n "$dead" ]; then
+            pass "$queue.dead: empty"
+        fi
+        [ "$retrying" -gt 0 ] && info "$queue: $retrying message(s) waiting to be retried"
     done
 
     local connections

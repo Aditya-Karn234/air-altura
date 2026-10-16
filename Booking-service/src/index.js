@@ -21,6 +21,8 @@ const CRON = require('./utils/common/cron-jobs');
 const Outbox = require('./services/outbox-service');
 const { requestLogger } = require('./middlewares');
 const { healthRouter } = require('./utils/health');
+const Metrics = require('./utils/metrics');
+const { Op } = require('sequelize');
 const app = express();
 
 let shuttingDown = false;
@@ -55,6 +57,14 @@ app.use(requestLogger);
 // Mount all versioned API routes under /api  →  /api/v1/...
 app.use('/api', apiRoutes)
 
+// Gauges read at scrape time (see utils/metrics and observability/alerts.yml)
+Metrics.setCollector('outbox_pending_events', () => Outbox.countPending());
+Metrics.setCollector('bookings_stale_unpaid', () => db.Booking.count({
+    where: { status: { [Op.in]: ['initiated', 'pending'] }, createdAt: { [Op.lt]: new Date(Date.now() - 20 * 60 * 1000) } },
+}));
+Metrics.setCollector('rabbitmq_connected', () => (RabbitMQ.isConnected() ? 1 : 0));
+const metricsServer = Metrics.startMetricsServer();
+
 const server = app.listen(ServerConfig.PORT, async () => {
     Logger.info('Booking Service started', { port: Number(ServerConfig.PORT) });
 
@@ -83,6 +93,7 @@ function shutdown(signal) {
 
     for (const task of cronTasks) task.stop();
     stopRelay();
+    metricsServer.close();
     server.close(async () => {
         await RabbitMQ.closeRabbitMQ();
         await db.sequelize.close().catch(() => {});

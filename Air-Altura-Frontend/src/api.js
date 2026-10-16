@@ -42,3 +42,18 @@ api.interceptors.response.use(
 );
 
 export default api;
+
+/*
+ * apiErrorMessage
+ * The message to show for a failed request: the server's explanation when it gave one, and the
+ * request's reference ID, so a customer can quote it to support and support can trace it
+ * (scripts/diagnose.sh --trace <id>).
+ */
+export function apiErrorMessage(err, fallback) {
+  const data = err?.response?.data;
+  const explanation = data?.error?.explanation
+    || (data?.message && data.message !== 'Something went wrong' ? data.message : null);
+  const message = (Array.isArray(explanation) ? explanation.join(', ') : explanation) || fallback;
+  const requestId = err?.response?.headers?.['x-request-id'];
+  return requestId ? `${message} (Reference: ${requestId})` : message;
+}

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useLocation, useNavigate, useBlocker, useBeforeUnload, Navigate } from 'react-router-dom';
 import { Plane, Clock, Users, Armchair, CalendarDays } from 'lucide-react';
-import api from '../api';
+import api, { apiErrorMessage } from '../api';
 
 const CLASS_LABELS = {
   'economy':         'Economy',
@@ -89,7 +89,7 @@ export default function PaymentPage() {
       );
       setConfirmed(true);
     } catch (err) {
-      setError(err.response?.data?.message || 'Payment failed. Please try again.');
+      setError(apiErrorMessage(err, 'Payment failed. Please try again.'));
     } finally {
       setLoading(false);
     }

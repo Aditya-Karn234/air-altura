@@ -1,0 +1,102 @@
+# Alert rules. Each one names the failure a customer would feel and what to check first.
+groups:
+  - name: air-altura
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is not answering metrics scrapes"
+          runbook: "docker compose ps; docker compose logs --tail 50 <service>"
+
+      - alert: BookingErrorRateHigh
+        expr: |
+          sum(rate(http_request_duration_seconds_count{service="booking-service",status=~"5.."}[5m]))
+            / sum(rate(http_request_duration_seconds_count{service="booking-service"}[5m])) > 0.01
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "More than 1% of booking requests are failing with 5xx"
+          runbook: "bash scripts/diagnose.sh --since 15m; trace a failing request ID"
+
+      - alert: BookingLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service="booking-service"}[5m]))) > 2
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Booking p95 latency above 2 s"
+
+      - alert: NegativeSeatCount
+        expr: flightclasses_negative_seats > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "A cabin has a negative seat count (overbooking) — must never happen"
+          runbook: "SELECT * FROM FLIGHTS.FlightClasses WHERE totalSeats < 0"
+
+      - alert: OutboxBacklog
+        expr: outbox_pending_events > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Events have waited 5+ minutes in the outbox: seats are not being restored and emails not sent"
+          runbook: "Check RabbitMQ (diagnose.sh); SELECT * FROM bookings_db.OutboxEvents WHERE status='pending'"
+
+      - alert: EventPublishFailures
+        expr: increase(outbox_publish_failures_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Publishing {{ $labels.queue }} failed; the outbox relay is retrying"
+
+      - alert: SeatRestorationDeadLettered
+        expr: increase(seat_restorations_total{result="dead_letter"}[15m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "A seat restoration could not be applied and is in seat.restoration.dead — seats are missing from inventory"
+          runbook: "Inspect seat.restoration.dead in the RabbitMQ UI (x-last-error header)"
+
+      - alert: EmailDeadLettered
+        expr: increase(emails_total{result="dead_letter"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Confirmation emails are in booking.confirmed.dead and need a manual resend"
+
+      - alert: RabbitMQDisconnected
+        expr: rabbitmq_connected == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} has had no RabbitMQ channel for 2 minutes"
+
+      - alert: StaleUnpaidBookings
+        expr: bookings_stale_unpaid > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Unpaid bookings older than 20 minutes still hold seats — the expiry cron is not running"
+
+      - alert: PaymentProtectionUnavailable
+        expr: increase(idempotency_requests_total{outcome="store_unavailable"}[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Payments are being refused because the idempotency store (MySQL) is unreachable"
+
+      - alert: FlightServiceCircuitOpen
+        expr: flight_service_circuit_open == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Booking has stopped calling the Flights Service (circuit open): new bookings fail with 503"
+
+      - alert: LogoutCheckSkipped
+        expr: increase(auth_blacklist_unavailable_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Redis is down: logged-out tokens are being accepted until they expire"
+
+      - alert: ProxyErrors
+        expr: increase(proxy_errors_total[5m]) > 10
+        labels: { severity: warning }
+        annotations:
+          summary: "The gateway could not reach {{ $labels.target }}"

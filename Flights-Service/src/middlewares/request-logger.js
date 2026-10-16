@@ -1,4 +1,5 @@
 const logger = require('../config/logger-config');
+const Metrics = require('../utils/metrics');
 const { REQUEST_ID_HEADER, resolveRequestId, runWithRequestId } = require('../utils/request-context');
 
 /*
@@ -18,6 +19,7 @@ function requestLogger(req, res, next) {
     const startedAt = process.hrtime.bigint();
     res.on('finish', () => {
         const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+        Metrics.observeRequest(req, res.statusCode, durationMs);
         const level = res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info';
         // 'finish' fires outside the request's async context, so pass requestId explicitly
         logger.log(level, 'request completed', {

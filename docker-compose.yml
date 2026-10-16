@@ -1,7 +1,16 @@
+# Log rotation for every container: json-file keeps `docker compose logs` (and diagnose.sh)
+# working, but without limits a long-running stack can fill the disk. 5 x 10 MB per container.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   mysql:
     image: mysql:8.4
     container_name: air-altura-mysql
+    logging: *default-logging
     restart: unless-stopped
     # A transaction waiting on a row lock gives up after 10 s (default 50 s), so a stuck lock
     # can't pin requests and pool connections for most of a minute.
@@ -28,6 +37,7 @@ services:
   db-users:
     image: mysql:8.4
     container_name: air-altura-db-users
+    logging: *default-logging
     restart: "no"
     depends_on:
       mysql:
@@ -41,6 +51,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: air-altura-redis
+    logging: *default-logging
     restart: unless-stopped
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
@@ -55,6 +66,7 @@ services:
   rabbitmq:
     image: rabbitmq:3-management
     container_name: air-altura-rabbitmq
+    logging: *default-logging
     restart: unless-stopped
     ports:
       - "127.0.0.1:${RABBITMQ_HOST_PORT:-5672}:5672"
@@ -72,6 +84,7 @@ services:
       context: .
       dockerfile: Flights-Service/Dockerfile
     container_name: air-altura-flights-seeder
+    logging: *default-logging
     restart: "no"
     depends_on:
       mysql:
@@ -104,6 +117,7 @@ services:
       context: .
       dockerfile: Flights-Service/Dockerfile
     container_name: air-altura-flights-service
+    logging: *default-logging
     restart: unless-stopped
     init: true
     depends_on:
@@ -146,6 +160,7 @@ services:
       context: .
       dockerfile: Booking-service/Dockerfile
     container_name: air-altura-booking-service
+    logging: *default-logging
     restart: unless-stopped
     init: true
     depends_on:
@@ -190,6 +205,7 @@ services:
       context: .
       dockerfile: API-Gateway/Dockerfile
     container_name: air-altura-api-gateway
+    logging: *default-logging
     restart: unless-stopped
     init: true
     depends_on:
@@ -236,6 +252,7 @@ services:
       context: .
       dockerfile: Notifications-Service/Dockerfile
     container_name: air-altura-notifications-service
+    logging: *default-logging
     restart: unless-stopped
     init: true
     depends_on:
@@ -262,12 +279,27 @@ services:
       args:
         VITE_API_URL: http://localhost:5000
     container_name: air-altura-frontend
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       api-gateway:
         condition: service_healthy
     ports:
       - "${FRONTEND_HOST_PORT:-5173}:80"
+
+  # Optional monitoring: docker compose --profile monitoring up -d  → http://localhost:9090
+  # Scrapes every service's internal metrics port and evaluates observability/alerts.yml.
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: air-altura-prometheus
+    logging: *default-logging
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    volumes:
+      - ./observability:/etc/prometheus:ro
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
 
 volumes:
   mysql_data:
