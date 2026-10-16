@@ -123,9 +123,8 @@ class FlightRepository extends CrudRepository {
      * Creates a flight together with its cabin-class inventory rows in a single transaction.
      * Called when the request body contains a seatClasses array (the v2 create path).
      *
-     * The economy class price and seat count are mirrored onto the Flight row so that the
-     * existing Booking Service HTTP call (which reads flight.price / flight.totalSeats) keeps
-     * working until Stage 6 removes those columns.
+     * The economy fare is mirrored onto Flight.price, which search sorts by. Seat counts live
+     * only on the FlightClasses rows (capacity = seats offered, totalSeats = seats left).
      *
      * @param {Object}   data             - All flight fields plus a seatClasses array.
      * @param {Array}    data.seatClasses - [{ seatClass, price, totalSeats }, ...] — one entry per cabin.
@@ -136,12 +135,9 @@ class FlightRepository extends CrudRepository {
         try {
             const { seatClasses, ...flightData } = data;
 
-            // Mirror economy values onto the Flight row for backward compatibility
+            // Flight.price is the fare search sorts by: economy if offered, else the cheapest cabin
             const economy = seatClasses.find(c => c.seatClass === 'economy');
-            if(economy){
-                flightData.price      = flightData.price      || economy.price;
-                flightData.totalSeats = flightData.totalSeats || economy.totalSeats;
-            }
+            flightData.price = flightData.price || (economy || [...seatClasses].sort((a, b) => a.price - b.price)[0]).price;
 
             const flight = await Flight.create(flightData, { transaction });
 

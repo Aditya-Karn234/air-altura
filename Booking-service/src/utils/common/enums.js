@@ -12,26 +12,23 @@
 /*
  * BOOKING_STATUS lifecycle:
  *
- *   INITIATED → user has created a booking, seats reserved, payment not yet made
- *               has 5 minutes to complete payment before being auto-cancelled
+ *   INITIATED → booking created and its seats reserved; payment not made yet.
+ *               The user has until expiresAt (10 minutes) to pay.
  *
- *   BOOKED    → payment confirmed, booking is complete and permanent
+ *   BOOKED    → payment confirmed; the booking is complete.
  *
- *   CANCELLED → booking was either:
- *               (a) abandoned — cron job bulk-cancelled it after 5 min expiry
- *               (b) expired at payment time — makePayment hard-enforced the 5-min window
- *               (c) explicitly cancelled (future feature)
- *               Cancelled bookings are NEVER deleted — kept for audit, fraud detection, analytics
+ *   CANCELLED → cancelled by the user, by a payment that arrived after expiresAt, by the
+ *               expiry cron (every 5 minutes), or because the seat reservation failed.
+ *               Its seats are given back through seat.restoration.
+ *               Cancelled bookings are never deleted — kept for audit and analytics.
  *
- *   PENDING   → placeholder for a real payment gateway flow (not currently used):
- *               would represent "payment submitted, awaiting gateway confirmation"
- *               if implemented, would sit between INITIATED and BOOKED
+ * ('pending' was a placeholder for a real payment gateway and was never used; it was removed
+ *  by migration 20261017000003.)
  */
 const BOOKING_STATUS = {
     BOOKED : 'booked',
     CANCELLED: 'cancelled',
-    INITIATED: 'initiated',
-    PENDING: 'pending'
+    INITIATED: 'initiated'
 }
 
 /*

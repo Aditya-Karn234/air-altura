@@ -1,5 +1,5 @@
 const {StatusCodes} = require('http-status-codes');
-const {ErrorResponse} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse} = require('../utils/common');
 const AppError = require('../utils/errors/app-error');
 /**
  * Middleware: validateCreateRequest (Cities)
@@ -11,6 +11,7 @@ const AppError = require('../utils/errors/app-error');
  * @param {import('express').NextFunction} next
  */
 function validateCreateRequest(req,res,next){
+    const ErrorResponse = newErrorResponse();
     if(!req.body.name){
         ErrorResponse.message = 'Something went wrong while creating city';
         ErrorResponse.error = new AppError('name not found in the oncoming request',StatusCodes.BAD_REQUEST)

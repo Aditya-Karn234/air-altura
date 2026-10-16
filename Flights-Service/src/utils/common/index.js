@@ -1,5 +1,5 @@
 module.exports = {
-    ErrorResponse : require('./errorresponse'),
-    SuccessResponse : require('./success-response'),
+    newErrorResponse : require('./errorresponse'),
+    newSuccessResponse : require('./success-response'),
     ENUMS : require('./enums')
 }

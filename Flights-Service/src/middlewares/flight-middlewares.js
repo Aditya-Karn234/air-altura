@@ -1,17 +1,14 @@
 const {StatusCodes} = require('http-status-codes');
-const {ErrorResponse, ENUMS} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse, ENUMS} = require('../utils/common');
 const { SEAT_TYPE } = ENUMS;
 const AppError = require('../utils/errors/app-error');
 /**
  * Middleware: validateCreateRequest (Flights)
  * Guards the POST /flights route by checking that all required fields are present in req.body.
  *
- * Two valid shapes:
- *  - v2 (preferred): seatClasses array present — price and totalSeats are derived from it.
- *  - v1 (legacy):    price and totalSeats present directly on the body.
- *
- * Required in both cases: flightNumber, airplaneId, departureAirportId, arrivalAirportId,
- *                         arrivalTime, departureTime.
+ * Required: flightNumber, airplaneId, departureAirportId, arrivalAirportId, arrivalTime,
+ *           departureTime, and seatClasses — one entry per cabin with price and totalSeats.
+ *           (The legacy flight-level price/totalSeats shape is gone: seats live on the cabins.)
  * Responds 400 BAD_REQUEST immediately with a descriptive message if any field is missing.
  *
  * @param {import('express').Request}  req
@@ -19,6 +16,7 @@ const AppError = require('../utils/errors/app-error');
  * @param {import('express').NextFunction} next
  */
 function validateCreateRequest(req, res, next){
+    const ErrorResponse = newErrorResponse();
     if(!req.body.flightNumber){
         ErrorResponse.message = 'Something went wrong while creating flight';
         ErrorResponse.error = new AppError('Flight number not found in the oncoming request', StatusCodes.BAD_REQUEST);
@@ -49,19 +47,16 @@ function validateCreateRequest(req, res, next){
         ErrorResponse.error = new AppError('Departure time not found in the oncoming request', StatusCodes.BAD_REQUEST);
         return res.status(StatusCodes.BAD_REQUEST).json(ErrorResponse);
     }
-    // v2 path: seatClasses array satisfies both price and seat-count requirements
-    const hasSeatClasses = Array.isArray(req.body.seatClasses) && req.body.seatClasses.length > 0;
-    if(!hasSeatClasses){
-        if(!req.body.price){
-            ErrorResponse.message = 'Something went wrong while creating flight';
-            ErrorResponse.error = new AppError('Price (or seatClasses) not found in the oncoming request', StatusCodes.BAD_REQUEST);
-            return res.status(StatusCodes.BAD_REQUEST).json(ErrorResponse);
-        }
-        if(!req.body.totalSeats){
-            ErrorResponse.message = 'Something went wrong while creating flight';
-            ErrorResponse.error = new AppError('Total seats (or seatClasses) not found in the oncoming request', StatusCodes.BAD_REQUEST);
-            return res.status(StatusCodes.BAD_REQUEST).json(ErrorResponse);
-        }
+    // Seat inventory lives on the cabins: at least one, each with a known class, a price and seats
+    const cabins = req.body.seatClasses;
+    const validCabin = (c) => c && Object.values(SEAT_TYPE).includes(c.seatClass)
+        && Number.isInteger(c.price) && c.price > 0
+        && Number.isInteger(c.totalSeats) && c.totalSeats > 0;
+    if(!Array.isArray(cabins) || cabins.length === 0 || !cabins.every(validCabin)
+        || new Set(cabins.map(c => c.seatClass)).size !== cabins.length){
+        ErrorResponse.message = 'Something went wrong while creating flight';
+        ErrorResponse.error = new AppError('seatClasses must list each cabin once, with a positive integer price and totalSeats', StatusCodes.BAD_REQUEST);
+        return res.status(StatusCodes.BAD_REQUEST).json(ErrorResponse);
     }
     next();
 }
@@ -76,6 +71,7 @@ function validateCreateRequest(req, res, next){
  * Responds 400 BAD_REQUEST with the first problem found; calls next() otherwise.
  */
 function validateUpdateSeatsRequest(req,res,next){
+    const ErrorResponse = newErrorResponse();
     const isPositiveInt = (v) => Number.isInteger(Number(v)) && Number(v) > 0 && String(v).trim() !== '';
     const problem =
         !isPositiveInt(req.params.id) ? 'flight id must be a positive integer' :

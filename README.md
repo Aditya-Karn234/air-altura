@@ -74,23 +74,25 @@ docker compose down -v
 
 - Frontend on `5173`
 - API Gateway on `5000`
-- Flights Service on `3000`
-- Booking Service on `4000`
-- MySQL on `3307`
-- Redis on `6380`
-- RabbitMQ on `5672`
-- RabbitMQ Management UI on `15672`
+- Flights Service on `3000` (localhost only)
+- Booking Service on `4000` (localhost only)
+- MySQL on `3307`, Redis on `6380`, RabbitMQ on `5672`, RabbitMQ Management UI on `15672` (localhost only)
+- Two one-shot setup containers: `db-users` (creates a MySQL user per service) and `flights-seeder` (migrations and seed data)
+
+Only the gateway and the frontend listen on all interfaces; everything else binds to `127.0.0.1`, so it is reachable from your machine (for `diagnose.sh`, tests and database tools) but not from the network.
+
+Every host port can be changed if it is taken, e.g. `FLIGHTS_HOST_PORT=3001 docker compose up -d` (also `BOOKING_HOST_PORT`, `GATEWAY_HOST_PORT`, `FRONTEND_HOST_PORT`, `MYSQL_HOST_PORT`, `REDIS_HOST_PORT`, `RABBITMQ_HOST_PORT`, `RABBITMQ_UI_HOST_PORT`).
+
+Optional monitoring: `docker compose --profile monitoring up -d` adds Prometheus on `http://localhost:9090` with the alert rules in `observability/alerts.yml`.
 
 ### Local data and tools
 
 All databases and queues run locally in Docker containers.
 
-- MySQL host for local tools: `127.0.0.1`
-- MySQL port: `3307`
-- MySQL user: `root`
-- MySQL password: value from `.env.docker`
-- RabbitMQ UI: `http://localhost:15672`
-- RabbitMQ default login: `guest` / `guest`
+- MySQL host for local tools: `127.0.0.1`, port `3307`
+- MySQL root password: `MYSQL_ROOT_PASSWORD` in `.env.docker`
+- Each service connects as its own user, limited to its own database: `auth_svc` (auth_db), `flights_svc` (FLIGHTS), `booking_svc` (bookings_db). Passwords: `AUTH_DB_PASSWORD`, `FLIGHTS_DB_PASSWORD`, `BOOKING_DB_PASSWORD`
+- RabbitMQ UI: `http://localhost:15672`, login `guest` / `guest`
 
 MySQL databases created by the stack:
 
@@ -109,23 +111,26 @@ RESEND_API_KEY=your_resend_api_key
 FROM_EMAIL=your_verified_sender@yourdomain.com
 ```
 
-Then rebuild the notifications service:
+Then restart the notifications service:
 
 ```bash
-docker compose up -d --build notifications-service
+docker compose up -d notifications-service
 ```
 
 Notes:
 
 - `onboarding@resend.dev` is only for limited testing.
 - To send real emails to real users, use a verified domain in Resend.
+- With the placeholder key every send is rejected and the message is moved to the `booking.confirmed.dead` queue, where `diagnose.sh` counts it. Nothing is silently dropped.
 
 ## Environment Files
 
 For local Docker, this repo uses:
 
 - `.env.docker.example` as the template
-- `.env.docker` as your local working copy
+- `.env.docker` as your local working copy (gitignored)
+
+Every container reads `.env.docker`, and `docker-compose.yml` doesn't override those values, so what you set there is what the services use. `diagnose.sh` fails if a required key is missing. Besides the database passwords, `INTERNAL_SERVICE_SECRET` is required: the gateway uses it to sign the user identity it forwards, and the Flights Service to authorise internal writes.
 
 Do not commit real secrets.
 
@@ -144,29 +149,29 @@ Required steps:
 
 Without that setup, the app can still run, but booking confirmation emails will not be delivered.
 
-## Architecture
-check out the detailed architecture in the
 ## Services
 
 | Service | Port | Responsibility |
 |---|---:|---|
 | Frontend | 5173 | React application |
-| API Gateway | 5000 | Auth, proxying, rate limiting |
-| Flights Service | 3000 | Flights, search, seat inventory |
-| Booking Service | 4000 | Booking lifecycle, payment flow, booking expiry |
-| Notifications Service | - | Queue consumer for confirmation emails |
-| MySQL | 3307 | Persistent storage |
-| Redis | 6380 | Caching, token blacklist, idempotency |
-| RabbitMQ | 5672 | Async events |
-| RabbitMQ UI | 15672 | Queue inspection |
+| API Gateway | 5000 | Auth, signed identity, rate limiting, proxying (read-only for flight data) |
+| Flights Service | 3000 (localhost) | Flights, search, seat inventory and reservation ledger |
+| Booking Service | 4000 (localhost) | Booking lifecycle, payment flow, booking expiry, event outbox |
+| Notifications Service | - | Queue consumer for confirmation emails (health on internal port 9100) |
+| MySQL | 3307 (localhost) | Persistent storage, one user per service |
+| Redis | 6380 (localhost) | Search cache, token blacklist, rate limits, idempotency response cache |
+| RabbitMQ | 5672 (localhost) | Async events, retry and dead-letter queues |
+| RabbitMQ UI | 15672 (localhost) | Queue inspection |
+
+Every backend service also serves `/health`, `/ready` and Prometheus metrics on internal port `9101`.
 
 ## Main Features
 
 - User registration and login
 - Flight search by route, date, travellers, class, stops, and sorting
-- Booking creation with reserved seats
+- Booking creation with reserved seats (never more than are left)
 - 10-minute payment window
-- Payment confirmation with idempotency protection
+- Payment confirmation with idempotency protection that survives a Redis outage
 - Automatic booking expiry and seat restoration
 - Booking history
 - Confirmation email after successful payment
@@ -174,10 +179,11 @@ check out the detailed architecture in the
 ## Technical Highlights
 
 - Node.js microservices
-- API Gateway as the single public backend entry point
-- MySQL with Sequelize migrations
-- Redis for caching, JWT blacklist, and payment idempotency
-- RabbitMQ for seat restoration and booking confirmation events
+- API Gateway as the single public backend entry point, with HMAC-signed identity for the services behind it
+- MySQL with Sequelize migrations, a per-booking seat ledger, and a transactional outbox
+- Redis for search caching, JWT blacklist, rate limits and replaying idempotent responses
+- RabbitMQ for seat restoration and booking confirmation events, with retry and dead-letter queues
+- Health/readiness endpoints, graceful shutdown, Prometheus metrics and alert rules
 - Docker Compose for one-command local setup
 
 ## API Overview
@@ -186,53 +192,87 @@ All frontend API traffic goes through the API gateway on `http://localhost:5000/
 
 ### Auth
 
-- `POST /auth/register`
+- `POST /auth/register` — limited to 20 requests per minute per IP (shared with login)
 - `POST /auth/login`
-- `DELETE /auth/logout`
+- `POST /auth/logout`
 
-### Flights
+### Flights (read-only through the gateway)
 
-- `GET /flights`
+- `GET /flights` — search; `limit` (default 100, max 200) and `offset` page the results
 - `GET /flights/:id`
-- `POST /flights`
+- `GET /airports`, `/cities`, `/airplanes`
 
-### Bookings
+Creating or changing flight data (`POST /flights`, `PATCH /flights/:id/seats`, `DELETE /cities/:id`, ...) is not exposed through the gateway (405). Those routes are for services and operators: call the Flights Service on its internal port with `x-internal-auth: <INTERNAL_SERVICE_SECRET>`.
 
-- `POST /booking`
-- `POST /booking/payment`
+### Bookings (JWT required)
+
+- `POST /booking` — optional `Idempotency-Key` header (the frontend sends one)
+- `POST /booking/payment` — `Idempotency-Key` header required
 - `POST /booking/cancel`
 - `GET /booking/my-bookings`
 
 ## Technical Design
 
-### ACID Transactions & Double-Booking Prevention
+### Seat Inventory & Double-Booking Prevention
 
-Every seat-count mutation runs inside a Sequelize unmanaged transaction with a `SELECT ... FOR UPDATE` row lock on the `FlightClasses` row. This serialises concurrent booking requests for the same cabin: the second request blocks at the lock until the first commits, then reads the updated count. If the locked row now has insufficient seats, it gets a 400, not a negative seat count.
+Each cabin (`FlightClasses` row) stores `capacity` (seats offered) and `totalSeats` (seats left). Seats are taken with one conditional statement:
 
-The booking creation itself is a cross-service transaction — the booking record and the HTTP seat deduction to the Flights Service must both succeed. If the PATCH fails, the transaction rolls back and no ghost booking persists.
+```sql
+UPDATE FlightClasses SET totalSeats = totalSeats - :seats
+WHERE flightId = :flightId AND seatClass = :seatClass AND totalSeats >= :seats
+```
 
-### Seat Expiry: Two-Layer System
+The check and the decrement are atomic, so of two requests for the last seat only one updates a row; the other affects 0 rows and gets `400 Not enough seats available`. A `CHECK (totalSeats >= 0)` constraint backs this up in the database itself. An integration test fires 10 concurrent bookings at a 3-seat cabin and asserts exactly 3 succeed.
 
-The 10-minute payment window is enforced by two independent mechanisms running in parallel:
+Every seat change is also recorded in `FLIGHTS.SeatReservations`, one row per booking, written in the same transaction:
 
-- **Cron janitor** — runs every 5 minutes, bulk-cancels all `INITIATED` bookings older than 10 minutes, publishes one `seat.restoration` RabbitMQ event per booking.
-- **Payment bouncer** — at the moment a user calls `/payment`, the service checks the booking age. If expired, it cancels immediately and returns 400, closing the worst-case 5-minute cron lag.
+- reserving the same booking twice is a no-op; releasing it twice is a no-op
+- a release that arrives before its reservation leaves a tombstone, so the late reservation is refused
+- seats held = `SUM(seats WHERE status = 'held')`, so `capacity - totalSeats` can be audited against it (`diagnose.sh` does)
 
-### Idempotency on Payment
+### Creating a Booking: Booking First, Then Seats
 
-The `POST /booking/payment` endpoint requires an `Idempotency-Key` UUID header. The first call claims the key atomically in Redis (`SET NX`), executes the payment and caches `{ statusCode, body }` for 24 hours. Any retry with the same key returns the cached response — the handler never runs twice. A duplicate that arrives while the first request is still running (a double-click) gets `409 Conflict` with `Retry-After: 1`. Only 2xx responses are cached; a failed payment releases the key so it can be retried after the client corrects the issue.
+The booking row and the seat count live in different databases, so they can't share a transaction. `createBooking`:
 
-Keys are scoped per user, so one user's key can never return another user's cached response. The in-progress claim expires after 60 seconds, so a request that dies mid-flight doesn't block retries.
+1. validates the request (1–9 seats, a known cabin) and reads the live flight
+2. commits the booking as `initiated`, with `expiresAt` = now + 10 minutes
+3. reserves the seats in the Flights Service, keyed by the booking ID (retried once on a timeout — safe, because it is idempotent)
+4. if the reservation is refused, or its outcome is unknown, cancels the booking, which publishes a release that gives the seats back if they were taken
 
-If Redis is down, the middleware fails open and lets the request through rather than blocking the payment endpoint.
+A booking row therefore always exists before seats are taken, and every way out of it (pay, cancel, expire) accounts for them. Calls to the Flights Service have a 5 s timeout and a circuit breaker (5 consecutive failures → fail fast for 30 s).
 
-### Event-Driven Seat Restoration
+### Seat Expiry: Two Layers
 
-All seat restoration on cancellation (manual, cron, or payment expiry) goes through a durable RabbitMQ `seat.restoration` queue. The Flights Service subscribes and increments the cabin seat count. Events survive RabbitMQ restarts (`persistent: true`) and wait in the queue if the Flights Service is temporarily down — no seat count is permanently lost.
+- **Cron janitor** — every 5 minutes, cancels each `initiated` booking past its `expiresAt`, one transaction per booking, and publishes one `seat.restoration` event each.
+- **Payment bouncer** — `/payment` refuses a booking past `expiresAt`, cancels it, and returns 400.
 
-Events are published **after** the transaction commits, never inside it. The DB is the source of truth.
+Both read the booking with `SELECT ... FOR UPDATE`, as does user cancellation. A payment and the cron can't both act on the same booking, and several Booking replicas running the cron don't double-cancel.
 
-Every service that talks to RabbitMQ reconnects on its own after a broker restart or dropped connection (every 5 seconds, `RABBITMQ_RECONNECT_DELAY_MS`), re-asserts its queues and re-subscribes its consumers. While the booking service is disconnected, a publish fails and is logged as an error rather than failing the request.
+### Idempotency
+
+`POST /booking/payment` requires an `Idempotency-Key` header; `POST /booking` accepts one.
+
+- The key is claimed in MySQL (`bookings_db.IdempotencyKeys`, unique per user + endpoint + key) before the handler runs.
+- A duplicate that arrives while the first request is running gets `409` with `Retry-After: 1`; one that arrives after it finished gets the stored response (`X-Request-Cached: true`).
+- Completed 2xx responses are kept for 24 hours and also cached in Redis for fast replay. A failed request releases its key so the client can fix the request and retry with it. Reusing a key with a different body gets `422`.
+- A claim whose request died is taken over after a 60 s lease.
+
+Because the key lives in MySQL, a Redis outage no longer leaves payments unprotected. If MySQL itself is unreachable the endpoint answers `503` — the payment couldn't have been recorded anyway. Paying a booking that is already `booked` (e.g. after a page reload with a new key) succeeds without confirming it a second time.
+
+### Events: Transactional Outbox, Retries and Dead Letters
+
+`booking.confirmed` and `seat.restoration` are written to `bookings_db.OutboxEvents` in the same transaction as the status change that causes them, then published on a confirm channel. A relay (every 5 s, `FOR UPDATE SKIP LOCKED`) retries anything RabbitMQ hasn't confirmed, so a broker outage delays events instead of losing them. Delivery is at-least-once, and both consumers are idempotent: seat restoration by booking ID (the ledger), emails through Resend's idempotency key `booking-confirmed/<bookingId>`.
+
+Consumers never requeue in a tight loop:
+
+| Queue | Transient failure | Permanent failure |
+|---|---|---|
+| `seat.restoration` | delay queues 5 s → 30 s → 5 min (up to 20 attempts) | invalid message, unknown cabin → `seat.restoration.dead` |
+| `booking.confirmed` | network, rate limit, Resend 5xx: 10 s → 60 s → 5 min (up to 5 attempts) | bad API key, invalid address, malformed message → `booking.confirmed.dead` |
+
+Dead-letter queues are for a person to inspect (`x-last-error` header) and replay; `diagnose.sh` and the alert rules flag them.
+
+Every service that talks to RabbitMQ reconnects on its own (every 5 s, `RABBITMQ_RECONNECT_DELAY_MS`), including when the broker is down at startup, re-asserts its queues and re-subscribes its consumers.
 
 ### Structured Logging & Request IDs
 
@@ -242,9 +282,9 @@ All four backend services write one JSON object per line to stdout:
 {"level":"info","message":"request completed","method":"POST","path":"/api/v1/booking/payment","status":200,"durationMs":41.2,"requestId":"5f0c…","service":"booking-service","timestamp":"2026-10-13T10:42:33.265Z"}
 ```
 
-The API Gateway reuses the caller's `X-Request-Id` header or generates a UUID, returns it in the response, and forwards it to the downstream service. The booking service passes it on to the Flights Service over HTTP and puts it in the headers of every RabbitMQ message it publishes. The Flights and Notifications consumers log under that same ID. One ID therefore follows a payment from the gateway through to the confirmation email. Cron-triggered cancellations get their own `cron-<uuid>` ID.
+The API Gateway reuses the caller's `X-Request-Id` header or generates a UUID, returns it in the response, and forwards it to the downstream service. The booking service passes it on to the Flights Service over HTTP and stores it with every outbox event, so the RabbitMQ message carries it even when the relay sends it later. The Flights and Notifications consumers log under that same ID. Cron-triggered cancellations get their own `cron-<uuid>` ID. When a request fails, the frontend shows the ID as "Reference: …" so a customer can quote it to support.
 
-The ID is held in `AsyncLocalStorage` (`src/utils/request-context.js` in each service), so code calls `Logger.info('…', { bookingId })` and never passes it by hand. Set `LOG_LEVEL` in `.env.docker` to change verbosity (default `info`).
+The ID is held in `AsyncLocalStorage` (`src/utils/request-context.js` in each service), so code calls `Logger.info('…', { bookingId })` and never passes it by hand. Set `LOG_LEVEL` in `.env.docker` to change verbosity (default `info`). Container logs are rotated (5 × 10 MB per container).
 
 To follow one request across services:
 
@@ -254,23 +294,34 @@ bash scripts/diagnose.sh --trace <request-id>
 docker compose logs --no-log-prefix api-gateway booking-service flights-service notifications-service | grep '"requestId":"<request-id>"'
 ```
 
+### Health, Shutdown and Metrics
+
+- `GET /health` (liveness) and `GET /ready` (readiness) on the gateway, Flights and Booking; Notifications serves them on internal port 9100. Readiness requires the database; Redis, RabbitMQ and the outbox show as `degraded` when they're down. Docker health checks call `/ready`.
+- `SIGTERM`/`SIGINT` stop new requests and scheduled work, let in-flight requests finish, and close RabbitMQ (unacked messages are requeued), the database and Redis, within 10 s.
+- Prometheus metrics on internal port 9101: request latency by route and status, booking/payment/cancellation outcomes, seat reservations and restorations, email results, outbox backlog, stale unpaid bookings, RabbitMQ connectivity, the circuit breaker, and the count of cabins with a negative seat count (must stay 0). `observability/alerts.yml` turns these into 14 alerts.
+
 ### Redis Caching
 
-Flight search results are cached for 4 hours. The cache key is a stable JSON serialisation of the query parameters with keys sorted alphabetically, so `?trips=X&tripDate=Y` and `?tripDate=Y&trips=X` hit the same key.
+Flight search results are cached in Redis. The key is a stable JSON serialisation of the query parameters (keys sorted, so `?trips=X&tripDate=Y` and `?tripDate=Y&trips=X` share it) plus the route's cache version:
 
-The flight detail page (used at booking time) always hits the DB directly — seat counts must be live.
+- a search for one route is cached for 4 hours, and any seat change on a flight of that route bumps the version, so the next search reads live seat counts
+- a search without a route is cached for 60 seconds
+- flights that departed since a result was cached are dropped on every read
+- concurrent misses for the same search share one database query
 
-Both the cache read and write are wrapped in independent try/catch blocks. Redis failure degrades to direct DB queries, never a 500 error.
+The flight detail page (used at booking time) always hits the DB directly. Every Redis call times out after 1 s and falls back to the database, never a 500.
 
 ### API Gateway Trust Model
 
-The API Gateway decodes the JWT and injects `x-user-id` and `x-user-email` headers before proxying. Downstream services read the user identity from these headers — never from the request body. This prevents clients from fabricating a userId to access another user's bookings.
+The gateway verifies the JWT, strips any identity headers the client sent, and forwards `x-user-id`, `x-user-email` and a timestamp signed with HMAC-SHA256 (`INTERNAL_SERVICE_SECRET`). The Booking Service rejects identities that are unsigned, tampered with, or older than 5 minutes — so a forged `x-user-id` sent straight to the service gets `401`. Flight data is read-only through the gateway; the Flights Service requires `x-internal-auth` for every write. Each service has its own MySQL user with access to its own database only.
 
-On logout, the token is added to a Redis blacklist (`blacklist:<token>`). Every authenticated request checks this key before verifying the JWT signature.
+On logout, the token is added to a Redis blacklist (`blacklist:<token>`) checked on every authenticated request. If Redis is down that check is skipped (logged and counted in metrics), so bookings keep working.
 
-### Multi-Cabin Schema (v2)
+Rate limits: 100 requests per minute per user on authenticated routes (per IP otherwise), and a separate 20 per minute per IP for login and register. Set `TRUST_PROXY` to the number of proxies in front of the gateway so `req.ip` is the real client. If Redis is down, requests are let through rather than failing.
 
-Flights have a separate `FlightClasses` table with one row per cabin (`economy`, `premium-economy`, `business`, `first-class`), each with its own `price` and `totalSeats`. Seat deductions and restorations target the specific cabin row. Flight creation with multiple cabins is atomic — if the `FlightClass` bulk insert fails, the parent `Flight` row is rolled back.
+### Multi-Cabin Schema
+
+Flights have a separate `FlightClasses` table with one row per cabin (`economy`, `premium-economy`, `business`, `first-class`), each with its own `price`, `capacity` and `totalSeats`. Creating a flight requires its cabins and is atomic — if the `FlightClass` bulk insert fails, the parent `Flight` row is rolled back. `Flights.price` is the economy fare, used to sort search results.
 
 ---
 
@@ -312,8 +363,9 @@ Features that are natural extensions to this system but not currently implemente
 
 ## Development Notes
 
-- The notifications service has no HTTP server. It stays alive as a RabbitMQ consumer.
-- The flights dataset is seeded through a one-time `flights-seeder` service.
+- The notifications service has no API; its only HTTP server answers health checks on internal port 9100.
+- The flights dataset is seeded through a one-time `flights-seeder` service. The seeders are safe to re-run after a partial failure (a partly seeded day is redone, complete days are skipped).
+- On Windows, `.gitattributes` keeps shell scripts checked out with LF line endings; a CRLF entrypoint would stop every container from starting.
 - The frontend is served from nginx in Docker, not the Vite dev server.
 
 ## Diagnostics
@@ -328,29 +380,32 @@ bash scripts/diagnose.sh --trace <id>  # every log line for one request ID, in t
 
 | Area | What it checks |
 |---|---|
-| Docker | daemon reachable, compose v2, `.env.docker` present |
-| Containers | each service running and healthy, seeder completed, restart counts (crash loops), OOM kills |
-| HTTP | gateway, flights, booking and frontend respond; gateway returns `X-Request-Id` |
-| MySQL | server up, all three databases exist, applied migrations vs files in the repo, upcoming flights left, unpaid bookings the cron should have cancelled, connection usage |
-| Redis | `PING`, memory and eviction (evictions can drop idempotency records), failed background saves, key counts per prefix |
-| RabbitMQ | node up, memory/disk alarms, each queue's consumers / backlog / durability, client connection count |
+| Docker | daemon reachable, compose v2, `.env.docker` present with every required setting |
+| Containers | each service running and healthy, `db-users` and seeder completed, restart counts (crash loops), OOM kills |
+| HTTP | flight search through the gateway, frontend, each service's `/ready` (and which dependencies are down), notifications readiness, gateway returns `X-Request-Id` |
+| MySQL | server up, all three databases exist, applied migrations vs files in the repo, upcoming flights left, unpaid bookings the cron should have cancelled, outbox events stuck over a minute, negative seat counts, seat ledger audit, connection usage |
+| Redis | `PING`, memory and eviction, failed background saves, key counts per prefix |
+| RabbitMQ | node up, memory/disk alarms, each queue's consumers / backlog / durability, dead-letter queue counts, messages waiting to be retried, client connection count |
 | Logs | error lines per service in the window, with the request ID of the latest ones |
 
 It needs only Docker and `curl` on the host; database commands run inside the containers. It exits `1` if any check fails, so it can be used in CI or a deploy script.
 
 ## Failure-Recovery Tests
 
-`tests/failure-recovery` covers booking idempotency and RabbitMQ message processing under failure. The tests use Node's built-in test runner, so there's nothing extra to install. They do need each service's dependencies installed (`npm install` in each service folder).
+`tests/failure-recovery` covers booking consistency, idempotency, messaging, trust boundaries and resilience under failure. The tests use Node's built-in test runner, so there's nothing extra to install. They do need each service's dependencies installed (`npm install` in each service folder).
 
-**Unit tests** need no Docker. They run the real middleware, consumers and RabbitMQ connection code against fake Redis/RabbitMQ that can be made to fail:
+**Unit tests** need no Docker. They run the real service code against fakes of the database, Redis, RabbitMQ, Resend and the Flights Service that can be made to fail:
 
 ```bash
 node --test "tests/failure-recovery/unit/*.test.js"
 ```
 
-- Idempotency: retry replays the cached response, concurrent duplicates → one charge and `409`s, failed payments are retryable, keys are per user, Redis down → fails open and recovers.
-- Consumers: DB down → seat restoration is requeued and applied on redelivery; email failures and malformed messages are discarded; request IDs carry over from message headers.
-- Connections: broker restart doesn't crash the service, reconnects once, re-registers consumers, keeps retrying while the broker is down.
+- Booking consistency: booking-first reservation, sold-out and timed-out reservations cancel the booking, seat-count validation, payment under a row lock (no second confirmation, expiry handled after the lock is released), idempotent cancellation, the cron skipping a booking paid meanwhile, the outbox and its relay.
+- Idempotency: replays, concurrent duplicates → one charge and `409`s, failed requests retryable, per-user keys, `422` on a reused key, abandoned claims, still protected with Redis down, `503` when the key store is down, booking creation with a key.
+- Consumers: retry with backoff, dead-letter queues for poison messages and permanent errors, idempotent restoration, Resend idempotency key, HTML escaping, no customer emails in logs, request IDs carried over.
+- Connections: broker restart and broker down at startup, reconnects once, re-registers consumers, retry/dead-letter queue topology, publisher confirms, graceful close.
+- Trust boundaries: the real gateway router in front of the real Booking and Flights checks — writes refused, client identity headers stripped, forged/tampered/stale identities rejected.
+- Resilience: circuit breaker, readiness checks, search cache invalidation, departed flights, single-flight misses, Redis down.
 
 **Integration tests** run against the live Docker stack and **stop and restart containers**. Run them on a local stack only:
 
@@ -360,10 +415,13 @@ node --test --test-concurrency=1 "tests/failure-recovery/integration/*.test.js"
 ```
 
 - Retried, concurrent, rejected-then-fixed and cross-user payments, counting the `booking.confirmed` messages actually queued.
+- 10 concurrent buyers for the last 3 seats → exactly 3 bookings, seat count never negative, ledger balanced.
+- A duplicate `seat.restoration` doesn't give seats back twice; a malformed one is dead-lettered.
+- A cancellation made while RabbitMQ is down waits in the outbox and is delivered when it comes back.
 - Flights Service down during a cancellation → restoration waits in the queue and seats come back when it restarts.
 - RabbitMQ restart → persistent messages survive; every service reconnects without Docker restarting it, and a payment + cancellation flow end to end afterwards.
 
-Override endpoints with `GATEWAY_URL`, `FLIGHTS_URL`, `RABBITMQ_API_URL` and `RABBITMQ_API_CREDENTIALS` (`user:pass`) if needed.
+Override endpoints with `GATEWAY_URL`, `FLIGHTS_URL`, `RABBITMQ_API_URL` and `RABBITMQ_API_CREDENTIALS` (`user:pass`) if needed (e.g. `FLIGHTS_URL=http://localhost:3001` when the stack runs with `FLIGHTS_HOST_PORT=3001`).
 
 ## k6 Performance Testing
 
@@ -390,6 +448,8 @@ The `k6` project was used to benchmark the performance of the Flights Service un
    - Simulated realistic traffic: 80% of requests targeting popular routes (cache hits) and 20% targeting random routes (cache misses).
 
 ### Results
+
+Measured 2026-05-10 with 20 virtual users, before search results were paginated (they are now capped at 200 per page), so these numbers have not been re-measured since.
 
 | Stage | Avg Latency | P95 Latency | Max Latency | Requests/sec |
 |---|---|---|---|---|

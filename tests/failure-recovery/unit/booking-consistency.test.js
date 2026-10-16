@@ -42,9 +42,11 @@ function fakeDatabase() {
     };
 
     db.addBooking = (fields) => {
+        const createdAt = fields.createdAt || new Date();
         const booking = {
             id: db.nextId++, flightId: 3, userId: 1, status: 'initiated', totalCost: 9000,
-            noOfSeats: 2, seatClass: 'economy', createdAt: new Date(), ...fields,
+            noOfSeats: 2, seatClass: 'economy', createdAt,
+            expiresAt: new Date(createdAt.getTime() + 10 * 60 * 1000), ...fields,
         };
         db.bookings.set(booking.id, booking);
         return booking;
@@ -61,6 +63,7 @@ function load({ flightClient } = {}) {
     const AppErrorPath = servicePath('Booking-service/src/utils/errors/app-error.js');
     class BookingRepository {
         async create(data) {
+            assert.ok(data.expiresAt instanceof Date, 'a booking is created with its payment deadline');
             return db.addBooking({ ...data, createdAt: new Date() });
         }
         async get(id) {
@@ -76,8 +79,8 @@ function load({ flightClient } = {}) {
         async update(data, id) {
             Object.assign(db.bookings.get(Number(id)), data);
         }
-        async getOldBookings(cutoff) {
-            return [...db.bookings.values()].filter((b) => ['initiated', 'pending'].includes(b.status) && b.createdAt < cutoff);
+        async getOldBookings(now) {
+            return [...db.bookings.values()].filter((b) => b.status === 'initiated' && b.expiresAt < now);
         }
     }
 
@@ -221,10 +224,9 @@ describe('cancellation', () => {
 
     it('the expiry cron does not cancel (or restore seats for) a booking that was paid meanwhile', async () => {
         const { BookingService, db } = load();
-        const cutoff = new Date(Date.now() - 10 * 60 * 1000);
         const b = db.addBooking({ status: 'booked', createdAt: new Date(Date.now() - 11 * 60 * 1000) });
 
-        assert.equal(await BookingService.cancelExpiredBooking(b.id, cutoff), false);
+        assert.equal(await BookingService.cancelExpiredBooking(b.id), false);
         assert.equal(statusOf(db, b.id), 'booked');
         assert.equal(db.outbox.length, 0);
     });

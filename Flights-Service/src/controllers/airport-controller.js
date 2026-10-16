@@ -1,6 +1,6 @@
 const { AirportService } = require('../services');
 const {StatusCodes} = require('http-status-codes');
-const {SuccessResponse, ErrorResponse} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse} = require('../utils/common');
 
 
 /**
@@ -14,6 +14,8 @@ const {SuccessResponse, ErrorResponse} = require('../utils/common');
  * Response 500 : unexpected database error.
  */
 async function createAirport(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const airport = await AirportService.createAirport({
             name: req.body.name,
@@ -39,6 +41,8 @@ async function createAirport(req,res){
  * Response 500: unexpected database error.
  */
 async function getAirports(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const airports = await AirportService.getAirports();
         SuccessResponse.data = airports;
@@ -58,6 +62,8 @@ async function getAirports(req,res){
  * Response 500: unexpected database error.
  */
 async function getAirport(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const airport = await AirportService.getAirport(id);
@@ -78,6 +84,8 @@ async function getAirport(req,res){
  * Response 500: unexpected database error.
  */
 async function destroyAirport(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const response = await AirportService.destroyAirport(id);
@@ -98,6 +106,8 @@ async function destroyAirport(req,res){
  * Response 500: unexpected database error.
  */
 async function updateAirport(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const data = req.body;

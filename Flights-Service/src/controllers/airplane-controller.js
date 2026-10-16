@@ -1,6 +1,6 @@
 const { AirplaneService } = require('../services');
 const {StatusCodes} = require('http-status-codes');
-const {SuccessResponse, ErrorResponse} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse} = require('../utils/common');
 
 
 /**
@@ -13,6 +13,8 @@ const {SuccessResponse, ErrorResponse} = require('../utils/common');
  * Response 500 : unexpected database error.
  */
 async function createAirplane(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const airplane = await AirplaneService.createAirplane({
             modelNumber:req.body.modelNumber,
@@ -38,6 +40,8 @@ async function createAirplane(req,res){
  * Response 500: unexpected database error.
  */
 async function getAirplanes(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     
     try {
         const airplanes = await AirplaneService.getAirplanes();
@@ -61,6 +65,8 @@ async function getAirplanes(req,res){
  * Response 500: unexpected database error.
  */
 async function getAirplane(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const airplane = await AirplaneService.getAirplane(id);
@@ -82,6 +88,8 @@ async function getAirplane(req,res){
  * Response 500: unexpected database error.
  */
 async function destroyAirplane(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const response = await AirplaneService.destroyAirplane(id);
@@ -102,6 +110,8 @@ async function destroyAirplane(req,res){
  * Response 500: unexpected database error.
  */
 async function updateAirplane(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const data = req.body;

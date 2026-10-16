@@ -1,6 +1,6 @@
 const { FlightService } = require('../services');
 const {StatusCodes} = require('http-status-codes');
-const {SuccessResponse, ErrorResponse} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse} = require('../utils/common');
 
 
 /**
@@ -9,11 +9,14 @@ const {SuccessResponse, ErrorResponse} = require('../utils/common');
  * The middleware validateCreateRequest runs before this and guarantees required fields are present.
  *
  * Request body: { flightNumber, airplaneId, departureAirportId, arrivalAirportId,
- *                 departureTime, arrivalTime, price, boardingGate, totalSeats }
+ *                 departureTime, arrivalTime, boardingGate,
+ *                 seatClasses: [{ seatClass, price, totalSeats }, ...] }
  * Response 201: { success: true, data: <Flight> }
  * Response 4xx/5xx: { success: false, error: <AppError> }
  */
 async function createFlight(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const flight = await FlightService.createFlight({
             flightNumber:       req.body.flightNumber,
@@ -24,8 +27,7 @@ async function createFlight(req,res){
             departureTime:      req.body.departureTime,
             price:              req.body.price,
             boardingGate:       req.body.boardingGate,
-            totalSeats:         req.body.totalSeats,
-            seatClasses:        req.body.seatClasses   // optional v2 cabin-class array
+            seatClasses:        req.body.seatClasses   // one entry per cabin offered
         });
         SuccessResponse.data = flight;
         return res.status(
@@ -46,6 +48,8 @@ async function createFlight(req,res){
  * Response 4xx/5xx: { success: false, error: <AppError> }
  */
 async function getAllFlights(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const flights = await FlightService.getAllFlights(req.query);
         SuccessResponse.data = flights;
@@ -67,6 +71,8 @@ async function getAllFlights(req,res){
  * Response 500: unexpected database error.
  */
 async function getFlight(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const flight = await FlightService.getFlight(id);
@@ -91,6 +97,8 @@ async function getFlight(req,res){
  * Response 409 : this booking's seats were already released
  */
 async function updateSeats(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const response = await FlightService.reserveSeats({
             bookingId: Number(req.body.bookingId),

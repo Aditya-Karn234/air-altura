@@ -5,7 +5,7 @@
  *
  * Problem without indexes:
  *   MySQL performs a full table scan on every flight search query.
- *   With 36,000 rows, this means reading every row to find matches.
+ *   The seeded schedule has ~162,000 flights, so that means reading every row to find matches.
  *
  * Indexes added:
  *

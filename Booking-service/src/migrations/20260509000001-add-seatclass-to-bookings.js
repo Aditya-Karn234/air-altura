@@ -1,7 +1,7 @@
 'use strict';
 
-const { ENUMS } = require('../utils/common');
-const { ECONOMY, PREMIUM_ECONOMY, BUSINESS, FIRST_CLASS } = ENUMS.SEAT_TYPE;
+// Literal values, not the live enums, so this migration stays reproducible
+const [ECONOMY, PREMIUM_ECONOMY, BUSINESS, FIRST_CLASS] = ['economy', 'premium-economy', 'business', 'first-class'];
 
 module.exports = {
     async up(queryInterface, Sequelize) {

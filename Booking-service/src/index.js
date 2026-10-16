@@ -60,7 +60,8 @@ app.use('/api', apiRoutes)
 // Gauges read at scrape time (see utils/metrics and observability/alerts.yml)
 Metrics.setCollector('outbox_pending_events', () => Outbox.countPending());
 Metrics.setCollector('bookings_stale_unpaid', () => db.Booking.count({
-    where: { status: { [Op.in]: ['initiated', 'pending'] }, createdAt: { [Op.lt]: new Date(Date.now() - 20 * 60 * 1000) } },
+    // Unpaid more than 10 minutes past their payment window (20 minutes after booking)
+    where: { status: 'initiated', expiresAt: { [Op.lt]: new Date(Date.now() - 10 * 60 * 1000) } },
 }));
 Metrics.setCollector('rabbitmq_connected', () => (RabbitMQ.isConnected() ? 1 : 0));
 const metricsServer = Metrics.startMetricsServer();

@@ -10,7 +10,7 @@ module.exports = {
   },
 
   async down(queryInterface, Sequelize) {
+    // MySQL drops the ENUM with the column (DROP TYPE is PostgreSQL-only and failed here)
     await queryInterface.removeColumn('Flights', 'stopType');
-    await queryInterface.sequelize.query("DROP TYPE IF EXISTS `enum_Flights_stopType`;");
   },
 };

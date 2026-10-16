@@ -20,6 +20,10 @@
  *
  * Identification:
  *   boardingGate = 'SEED' — down() deletes only this marker; CASCADE handles child tables.
+ *
+ * Safe to re-run after a partial failure: cities and airports are INSERT IGNORE, airplanes are
+ * looked up by model number (not assumed to be IDs 1-4), and each day is checked first — a
+ * complete day is skipped, a partly inserted day is deleted and redone.
  */
 
 const SEAT_CLASSES = ['economy', 'premium-economy', 'business', 'first-class'];
@@ -32,11 +36,12 @@ const CLASS_PRICE_MULTIPLIER = {
 };
 
 // Per-class seat capacity by airplane ID (A320=1, B777=2, A380=3, B737=4)
+// Per-class seat capacity by airplane model
 const AIRPLANE_CLASS_SEATS = {
-  1: { 'economy': 144, 'premium-economy': 24, 'business': 12, 'first-class':  0 },
-  2: { 'economy': 300, 'premium-economy': 52, 'business': 36, 'first-class':  8 },
-  3: { 'economy': 420, 'premium-economy': 76, 'business': 48, 'first-class': 11 },
-  4: { 'economy': 132, 'premium-economy': 18, 'business': 10, 'first-class':  0 },
+  AIRBUS320: { 'economy': 144, 'premium-economy': 24, 'business': 12, 'first-class':  0 },
+  BOEING777: { 'economy': 300, 'premium-economy': 52, 'business': 36, 'first-class':  8 },
+  AIRBUS380: { 'economy': 420, 'premium-economy': 76, 'business': 48, 'first-class': 11 },
+  BOEING737: { 'economy': 132, 'premium-economy': 18, 'business': 10, 'first-class':  0 },
 };
 
 // 45 unique pairs — both directions built programmatically (90 routes total)
@@ -72,7 +77,7 @@ const DEPARTURE_TIMES = [
 ];
 
 const CARRIERS  = ['6E', 'AI', 'SG', 'UK', 'IX', 'G8', 'QP', 'I5'];
-const AIRPLANES = [1, 2, 3, 4]; // airplane IDs
+const AIRPLANE_MODELS = ['AIRBUS320', 'BOEING777', 'AIRBUS380', 'BOEING737'];
 
 const CITIES_TO_ADD = [
   'Hyderabad', 'Kochi', 'Kolkata', 'Ahmedabad', 'Jaipur', 'Pune',
@@ -125,7 +130,8 @@ module.exports = {
 
     // ── 1. Cities ──────────────────────────────────────────────────────────────
     await queryInterface.bulkInsert('Cities',
-      CITIES_TO_ADD.map(name => ({ name, createdAt: now, updatedAt: now }))
+      CITIES_TO_ADD.map(name => ({ name, createdAt: now, updatedAt: now })),
+      { ignoreDuplicates: true }
     );
 
     const cityRows = await queryInterface.sequelize.query(
@@ -141,8 +147,16 @@ module.exports = {
         name: a.name, code: a.code, address: a.address,
         cityId: cityMap[a.cityName],
         createdAt: now, updatedAt: now,
-      }))
+      })),
+      { ignoreDuplicates: true }
     );
+
+    const planes = await queryInterface.sequelize.query(
+      'SELECT id, modelNumber FROM Airplanes', { type: queryInterface.sequelize.QueryTypes.SELECT });
+    const planeIds = Object.fromEntries(planes.map(p => [p.modelNumber, p.id]));
+    for (const model of AIRPLANE_MODELS) {
+      if (!planeIds[model]) throw new Error(`Airplane ${model} is missing — run the add-airplanes seeder first`);
+    }
 
     // ── 3. Routes ──────────────────────────────────────────────────────────────
     const ROUTES = buildRoutes(); // 90
@@ -159,6 +173,19 @@ module.exports = {
       const dayEnd   = new Date(date);
       dayEnd.setDate(dayEnd.getDate() + 1);
 
+      // Resume support: skip a complete day, redo a partial one
+      const [{ existing }] = await queryInterface.sequelize.query(
+        "SELECT COUNT(*) AS existing FROM Flights WHERE boardingGate = 'SEED' AND departureTime >= ? AND departureTime < ?",
+        { replacements: [dayStart, dayEnd], type: queryInterface.sequelize.QueryTypes.SELECT }
+      );
+      if (Number(existing) === ROUTES.length * DEPARTURE_TIMES.length) continue;
+      if (Number(existing) > 0) {
+        await queryInterface.sequelize.query(
+          "DELETE FROM Flights WHERE boardingGate = 'SEED' AND departureTime >= ? AND departureTime < ?",
+          { replacements: [dayStart, dayEnd] }
+        );
+      }
+
       const flightRows = [];
       const meta       = [];   // parallel array — same length, same order as flightRows
 
@@ -166,7 +193,8 @@ module.exports = {
         const route      = ROUTES[routeIdx];
         // ONE_STOP: only on longer routes (>100 min) and every 3rd routeIdx
         const isOneStop  = route.durationMins > 100 && routeIdx % 3 === 0;
-        const airplaneId = AIRPLANES[(routeIdx + day) % AIRPLANES.length];
+        const model      = AIRPLANE_MODELS[(routeIdx + day) % AIRPLANE_MODELS.length];
+        const airplaneId = planeIds[model];
 
         // Intermediate stop airport (pick from airports that aren't origin or destination)
         let stopAirportCode = null;
@@ -195,14 +223,13 @@ module.exports = {
             departureTime,
             arrivalTime,
             price:      basePrice,   // economy base — kept for backward compat (Stage 6 removes this)
-            totalSeats: AIRPLANE_CLASS_SEATS[airplaneId]['economy'],
             boardingGate: 'SEED',
             stopType:   isOneStop ? 'ONE_STOP' : 'DIRECT',
             createdAt: now,
             updatedAt: now,
           });
 
-          meta.push({ routeIdx, timeIdx, airplaneId, basePrice, isOneStop, stopAirportCode, layoverMins, departureTime, route });
+          meta.push({ routeIdx, timeIdx, model, basePrice, isOneStop, stopAirportCode, layoverMins, departureTime, route });
         }
       }
 
@@ -224,7 +251,7 @@ module.exports = {
       for (let i = 0; i < inserted.length; i++) {
         const flightId  = inserted[i].id;
         const m         = meta[i];
-        const classCaps = AIRPLANE_CLASS_SEATS[m.airplaneId];
+        const classCaps = AIRPLANE_CLASS_SEATS[m.model];
         const factor    = availFactor(m.routeIdx, m.timeIdx);
 
         for (const seatClass of SEAT_CLASSES) {

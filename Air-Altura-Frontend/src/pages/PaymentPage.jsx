@@ -36,9 +36,15 @@ function formatDuration(dep, arr) {
   return `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`;
 }
 
-function getRemainingSeconds(createdAt) {
-  const elapsed = Date.now() - new Date(createdAt).getTime();
-  return Math.max(0, Math.floor((PAYMENT_WINDOW_MS - elapsed) / 1000));
+// The server sets booking.expiresAt; older responses only had createdAt
+function paymentDeadline(booking) {
+  if (booking?.expiresAt) return new Date(booking.expiresAt).getTime();
+  if (booking?.createdAt) return new Date(booking.createdAt).getTime() + PAYMENT_WINDOW_MS;
+  return null;
+}
+
+function getRemainingSeconds(deadline) {
+  return Math.max(0, Math.floor((deadline - Date.now()) / 1000));
 }
 
 export default function PaymentPage() {
@@ -57,19 +63,20 @@ export default function PaymentPage() {
   const [confirmed, setConfirmed]   = useState(false);
   const [expired, setExpired]       = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const deadline = paymentDeadline(booking);
   const [secondsLeft, setSecondsLeft] = useState(() =>
-    booking?.createdAt ? getRemainingSeconds(booking.createdAt) : 600
+    deadline ? getRemainingSeconds(deadline) : 600
   );
 
   useEffect(() => {
-    if (!booking?.createdAt || confirmed || expired) return;
+    if (!deadline || confirmed || expired) return;
     const id = setInterval(() => {
-      const remaining = getRemainingSeconds(booking.createdAt);
+      const remaining = getRemainingSeconds(deadline);
       setSecondsLeft(remaining);
       if (remaining === 0) setExpired(true);
     }, 1000);
     return () => clearInterval(id);
-  }, [booking?.createdAt, confirmed, expired]);
+  }, [deadline, confirmed, expired]);
 
   const blocker = useBlocker(!confirmed && !expired);
   useBeforeUnload(useCallback(() => !confirmed && !expired, [confirmed, expired]));

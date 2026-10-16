@@ -13,7 +13,7 @@
 
 const {StatusCodes} = require('http-status-codes')
 const BookingService = require('../services/booking-service')
-const {SuccessResponse,ErrorResponse} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse} = require('../utils/common');
 const { Logger } = require('../config');
 
 // Expected failures (4xx: expired booking, cost mismatch) are warnings; anything else is an error
@@ -39,6 +39,8 @@ function logFailure(action, error) {
  *   400/500   — not enough seats, flight not found, or unexpected error
  */
 async function createBooking(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
 
         const response = await BookingService.createBooking({
@@ -77,6 +79,8 @@ async function createBooking(req,res){
  *   500       — unexpected server error
  */
 async function makePayment(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const response = await BookingService.makePayment({
             bookingId: req.body.bookingId,
@@ -113,6 +117,8 @@ async function makePayment(req,res){
  *   500     — unexpected error
  */
 async function cancelUserBooking(req, res) {
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         await BookingService.cancelUserBooking({
             bookingId: req.body.bookingId,
@@ -139,6 +145,8 @@ async function cancelUserBooking(req, res) {
  *   500     — unexpected error
  */
 async function getMyBookings(req, res) {
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const bookings = await BookingService.getBookingsByUser(req.headers['x-user-id']);
         SuccessResponse.data = bookings;

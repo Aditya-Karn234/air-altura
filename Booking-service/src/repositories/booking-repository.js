@@ -16,7 +16,7 @@ const {Booking} = require('../models');
 const CrudRepository = require('./crud-repository');
 const {Op} = require('sequelize');
 const { ENUMS } = require('../utils/common')
-const {INITIATED, PENDING} = ENUMS.BOOKING_STATUS;
+const {INITIATED} = ENUMS.BOOKING_STATUS;
 
 
 class BookingRepository extends CrudRepository{
@@ -74,14 +74,15 @@ class BookingRepository extends CrudRepository{
 
     /*
      * getOldBookings
-     * Unpaid bookings created before `timestamp` — the expiry cron's candidates.
-     * A plain read; the cron re-checks each one under a row lock before cancelling it.
+     * Unpaid bookings whose payment window ended before `now` — the expiry cron's candidates
+     * (index idx_bookings_status_expires). A plain read; the cron re-checks each one under a
+     * row lock before cancelling it.
      */
-    async getOldBookings(timestamp) {
+    async getOldBookings(now) {
         return await Booking.findAll({
             where: {
-                createdAt: { [Op.lt]: timestamp },
-                status: { [Op.in]: [INITIATED, PENDING] }
+                status: INITIATED,
+                expiresAt: { [Op.lt]: now }
             },
             order: [['id', 'ASC']]
         });

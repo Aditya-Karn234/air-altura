@@ -76,9 +76,7 @@ async function createFlight(data){
         if(compareTime(data.departureTime, data.arrivalTime)){
             throw new AppError('Departure time must be before arrival time', StatusCodes.BAD_REQUEST);
         }
-        const flight = data.seatClasses
-            ? await flightRepository.createFlightWithClasses(data)
-            : await flightRepository.create(data);
+        const flight = await flightRepository.createFlightWithClasses(data);
         return flight;
     }catch(error){
         if(error instanceof AppError) throw error;

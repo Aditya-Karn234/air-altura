@@ -34,7 +34,7 @@ const Metrics = require('../utils/metrics');
 // single shared instance of the repository used across all service functions
 const bookingRepository = new BookingRepository()
 const { ENUMS } = require('../utils/common')
-const {BOOKED,CANCELLED,INITIATED,PENDING} = ENUMS.BOOKING_STATUS;
+const {BOOKED,CANCELLED,INITIATED} = ENUMS.BOOKING_STATUS;
 const { ECONOMY } = ENUMS.SEAT_TYPE;
 
 const PAYMENT_WINDOW_MS = 10 * 60 * 1000;
@@ -175,7 +175,8 @@ async function createBooking(data){
         status:    INITIATED,
         totalCost: seats * flightClass.price,
         noOfSeats: seats,
-        seatClass
+        seatClass,
+        expiresAt: new Date(Date.now() + PAYMENT_WINDOW_MS)
     });
 
     // Step 4: take the seats
@@ -212,7 +213,7 @@ async function createBooking(data){
  *  2. Cancelled → 400 expired
  *  3. Amount must match
  *  4. Already booked → success, and nothing is published again (no second email)
- *  5. Older than the 10-minute window → expired (cancelled after this transaction, then 400)
+ *  5. Past expiresAt (10 minutes after booking) → expired (cancelled after this transaction, then 400)
  *  6. Mark booked and write booking.confirmed to the outbox, in the same transaction
  * After commit, publish the event.
  *
@@ -246,7 +247,7 @@ async function makePayment(data){
             alreadyBooked = true;
             return null;
         }
-        if(Date.now() - new Date(booking.createdAt).getTime() > PAYMENT_WINDOW_MS){
+        if(Date.now() > new Date(booking.expiresAt).getTime()){
             // Cancel after this transaction ends: cancelBooking needs the row lock we hold
             expired = true;
             return null;
@@ -316,11 +317,10 @@ async function cancelBooking(bookingId, reason = 'user'){
  *
  * Returns: true if cancelled
  */
-async function cancelExpiredBooking(bookingId, cutoff){
+async function cancelExpiredBooking(bookingId, now = new Date()){
     const event = await db.sequelize.transaction(async (transaction) => {
         const booking = await bookingRepository.getForUpdate(bookingId, transaction);
-        const unpaid = booking.status === INITIATED || booking.status === PENDING;
-        if(!unpaid || new Date(booking.createdAt) >= cutoff) return null;
+        if(booking.status !== INITIATED || new Date(booking.expiresAt) >= now) return null;
 
         await bookingRepository.update({status: CANCELLED}, booking.id, transaction);
         return Outbox.enqueue('seat.restoration', restorationEvent(booking), transaction);
@@ -343,13 +343,13 @@ async function cancelExpiredBooking(bookingId, cutoff){
  * Returns: the number of bookings this run cancelled
  */
 async function cancelOldBookings(){
-    const cutoff = new Date(Date.now() - PAYMENT_WINDOW_MS);
+    const now = new Date();
     let cancelled = 0;
     try {
-        const candidates = await bookingRepository.getOldBookings(cutoff);
+        const candidates = await bookingRepository.getOldBookings(now);
         for (const booking of candidates) {
             try {
-                if (await cancelExpiredBooking(booking.id, cutoff)) cancelled++;
+                if (await cancelExpiredBooking(booking.id, now)) cancelled++;
             } catch (error) {
                 Logger.error('Failed to cancel expired booking', { bookingId: booking.id, err: error });
             }

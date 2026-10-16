@@ -1,8 +1,8 @@
 'use strict';
 /** @type {import('sequelize-cli').Migration} */
-const {ENUMS} = require('../utils/common');
-
-const{ BOOKED,CANCELLED,INITIATED,PENDING} = ENUMS.BOOKING_STATUS
+// Literal values, not the live enums: a migration must keep producing the schema it produced
+// when it was written ('pending' is removed later by 20261017000003).
+const [BOOKED, CANCELLED, INITIATED, PENDING] = ['booked', 'cancelled', 'initiated', 'pending'];
 module.exports = {
   async up(queryInterface, Sequelize) {
     await queryInterface.createTable('Bookings', {

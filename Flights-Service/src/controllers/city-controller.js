@@ -1,6 +1,6 @@
 const { CityService } = require('../services');
 const {StatusCodes} = require('http-status-codes');
-const {SuccessResponse, ErrorResponse} = require('../utils/common');
+const {newSuccessResponse, newErrorResponse} = require('../utils/common');
 
 
 /**
@@ -14,6 +14,8 @@ const {SuccessResponse, ErrorResponse} = require('../utils/common');
  * Response 500 : unexpected database error.
  */
 async function createCity(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const city = await CityService.createCity({
             name: req.body.name
@@ -40,6 +42,8 @@ async function createCity(req,res){
  * Response 500: unexpected database error.
  */
 async function destroyCity(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const response = await CityService.destroyCity(id);
@@ -60,6 +64,8 @@ async function destroyCity(req,res){
  * Response 500: unexpected database error.
  */
 async function updateCity(req,res){
+    const SuccessResponse = newSuccessResponse();
+    const ErrorResponse = newErrorResponse();
     try {
         const id = req.params.id;
         const data = req.body;

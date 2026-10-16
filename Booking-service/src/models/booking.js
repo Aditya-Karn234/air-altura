@@ -5,7 +5,7 @@ const {
 
 const { ENUMS } = require('../utils/common');
 
-const { BOOKED, CANCELLED, INITIATED, PENDING } = ENUMS.BOOKING_STATUS;
+const { BOOKED, CANCELLED, INITIATED } = ENUMS.BOOKING_STATUS;
 const { ECONOMY, PREMIUM_ECONOMY, BUSINESS, FIRST_CLASS } = ENUMS.SEAT_TYPE;
 
 module.exports = (sequelize, DataTypes) => {
@@ -31,7 +31,7 @@ module.exports = (sequelize, DataTypes) => {
     status: {
       type: DataTypes.ENUM,
       allowNull:false,
-      values:[BOOKED,CANCELLED,INITIATED,PENDING],
+      values:[BOOKED,CANCELLED,INITIATED],
       defaultValue:INITIATED
     },
     totalCost: {
@@ -40,11 +40,18 @@ module.exports = (sequelize, DataTypes) => {
     },
     noOfSeats: {
       type: DataTypes.INTEGER,
+      allowNull: false
     },
     seatClass: {
       type: DataTypes.ENUM,
       values: [ECONOMY, PREMIUM_ECONOMY, BUSINESS, FIRST_CLASS],
-      allowNull: true   // nullable — pre-v2 bookings have no cabin class
+      allowNull: false,
+      defaultValue: ECONOMY
+    },
+    // End of the payment window; unpaid bookings past it are cancelled
+    expiresAt: {
+      type: DataTypes.DATE,
+      allowNull: false
     }
   },
   {
