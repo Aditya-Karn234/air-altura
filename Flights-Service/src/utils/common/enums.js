@@ -5,6 +5,13 @@ const SEAT_TYPE = {
     PREMIUM_ECONOMY:'premium-economy'
 }
 
+// SeatReservations.status — whether a booking still holds its seats
+const RESERVATION_STATUS = {
+    HELD: 'held',
+    RELEASED: 'released'
+}
+
 module.exports = {
-    SEAT_TYPE
+    SEAT_TYPE,
+    RESERVATION_STATUS
 }

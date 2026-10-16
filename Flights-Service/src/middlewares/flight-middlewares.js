@@ -1,5 +1,6 @@
 const {StatusCodes} = require('http-status-codes');
-const {ErrorResponse} = require('../utils/common');
+const {ErrorResponse, ENUMS} = require('../utils/common');
+const { SEAT_TYPE } = ENUMS;
 const AppError = require('../utils/errors/app-error');
 /**
  * Middleware: validateCreateRequest (Flights)
@@ -68,24 +69,29 @@ function validateCreateRequest(req, res, next){
 
 /**
  * Middleware: validateUpdateSeatsRequest (Flights)
- * Guards the PATCH /flights/:id/seats route by ensuring `seats` is present in req.body.
- * Responds 400 BAD_REQUEST if the field is missing; calls next() otherwise.
+ * Guards PATCH /flights/:id/seats. Every seat change must name the booking it belongs to
+ * (that is what makes it idempotent and auditable) and the cabin it applies to.
  *
- * @param {import('express').Request}  req
- * @param {import('express').Response} res
- * @param {import('express').NextFunction} next
+ * Required: :id, bookingId and seats as positive integers; seatClass one of the four cabins.
+ * Responds 400 BAD_REQUEST with the first problem found; calls next() otherwise.
  */
 function validateUpdateSeatsRequest(req,res,next){
-  
-    if(!req.body.seats){
+    const isPositiveInt = (v) => Number.isInteger(Number(v)) && Number(v) > 0 && String(v).trim() !== '';
+    const problem =
+        !isPositiveInt(req.params.id) ? 'flight id must be a positive integer' :
+        !isPositiveInt(req.body.bookingId) ? 'bookingId must be a positive integer' :
+        !isPositiveInt(req.body.seats) ? 'seats must be a positive integer' :
+        !Object.values(SEAT_TYPE).includes(req.body.seatClass) ? `seatClass must be one of ${Object.values(SEAT_TYPE).join(', ')}` :
+        null;
+
+    if(problem){
         ErrorResponse.message = 'Something went wrong while updating flight';
-        ErrorResponse.error = new AppError('seats not found in the oncoming request',StatusCodes.BAD_REQUEST)
+        ErrorResponse.error = new AppError(problem, StatusCodes.BAD_REQUEST);
         return res.status(StatusCodes.BAD_REQUEST).json(ErrorResponse);
     }
 
     next();
 }
-
 
 
 module.exports = {validateCreateRequest,validateUpdateSeatsRequest};

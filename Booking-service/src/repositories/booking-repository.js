@@ -2,11 +2,12 @@
  * BookingRepository
  *
  * Extends CrudRepository with Booking-specific data access methods.
- * Overrides get, update, and create from the base class to add transaction support,
+ * Overrides get and update from the base class to add transaction support,
  * since the booking flow requires multiple queries to be atomic.
  *
- * Also adds cancelOldBookings — a bulk update query used by the cron job,
- * which cannot be expressed through the generic CrudRepository interface.
+ * getForUpdate takes a row lock on the booking. Every status change (pay, cancel, expire)
+ * reads the booking through it, so the status it checks is the status it changes — two
+ * concurrent actions on one booking queue instead of both acting on a stale snapshot.
  */
 
 const {StatusCodes} = require('http-status-codes')
@@ -15,7 +16,7 @@ const {Booking} = require('../models');
 const CrudRepository = require('./crud-repository');
 const {Op} = require('sequelize');
 const { ENUMS } = require('../utils/common')
-const {BOOKED,CANCELLED,INITIATED} = ENUMS.BOOKING_STATUS;
+const {INITIATED, PENDING} = ENUMS.BOOKING_STATUS;
 
 
 class BookingRepository extends CrudRepository{
@@ -24,27 +25,12 @@ class BookingRepository extends CrudRepository{
     }
 
     /*
-     * createBooking (override of base create)
-     * Creates a new booking row inside a transaction.
-     * The base class create() has no transaction support, so we override it here.
-     *
-     * Receives: data (booking fields), transaction (Sequelize transaction object)
-     * Returns:  newly created Booking instance
-     */
-    async createBooking(data,transaction){
-        const response =  await Booking.create(data,{transaction:transaction});
-        return response;
-    }
-
-    /*
      * get (override)
      * Fetches a booking by primary key, optionally bound to a transaction.
-     * Overrides base class to accept a transaction parameter — needed when the
-     * read must be part of a larger atomic operation (e.g. during payment or cancellation).
+     * A plain read: inside a REPEATABLE READ transaction it sees a snapshot, so don't decide
+     * a status change from it — use getForUpdate.
      *
-     * Receives: id (number), transaction (optional)
-     * Returns:  Booking instance
-     * Throws:   AppError 404 if not found
+     * Throws: AppError 404 if not found
      */
     async get(data,transaction){
             const response = await this.model.findByPk(data,{transaction:transaction});
@@ -55,14 +41,25 @@ class BookingRepository extends CrudRepository{
     }
 
     /*
+     * getForUpdate
+     * Fetches a booking with SELECT ... FOR UPDATE inside the given transaction. Returns the
+     * latest committed row and blocks other writers to it until the transaction ends.
+     *
+     * Throws: AppError 404 if not found
+     */
+    async getForUpdate(id, transaction){
+        const response = await this.model.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
+        if(!response){
+            throw new AppError('Not able to find a resource',StatusCodes.NOT_FOUND);
+        }
+        return response;
+    }
+
+    /*
      * update (override)
      * Updates a booking row by id, bound to a transaction.
-     * Overrides base class to accept a transaction parameter — ensures the update
-     * is part of the same atomic operation as the surrounding queries.
      *
-     * Receives: data (fields to update), id (number), transaction (Sequelize transaction)
-     * Returns:  [ affectedRows ]
-     * Throws:   AppError 404 if no row was updated
+     * Throws: AppError 404 if no row was updated
      */
     async update(data, id, transaction) {
         const response = await this.model.update(data, {
@@ -76,66 +73,24 @@ class BookingRepository extends CrudRepository{
     }
 
     /*
-     * cancelOldBookings
-     * Bulk UPDATE — cancels all bookings that are:
-     *   - older than the provided timestamp (createdAt < timestamp, i.e. older than 5 mins ago)
-     *   - NOT already BOOKED (don't touch completed bookings)
-     *   - NOT already CANCELLED (avoid redundant updates)
-     *
-     * This effectively targets INITIATED and PENDING bookings that were abandoned.
-     * Called by the cron job every 2 minutes via BookingService.cancelOldBookings().
-     *
-     * Single bulk query — no row-by-row looping, efficient regardless of row count.
-     *
-     * Receives: timestamp (Date) — the cutoff time (now - 5 minutes)
-     * Returns:  [ affectedRows ] — 0 means no abandoned bookings found this tick
-     */
-    /*
      * getOldBookings
-     * Fetches all INITIATED/PENDING bookings older than the given timestamp.
-     * Called by the cron job BEFORE cancelling, so we have the data needed
-     * to publish seat restoration events to RabbitMQ.
-     *
-     * Receives: timestamp (Date) — cutoff time (now - 5 minutes)
-     * Returns:  array of Booking instances (may be empty)
+     * Unpaid bookings created before `timestamp` — the expiry cron's candidates.
+     * A plain read; the cron re-checks each one under a row lock before cancelling it.
      */
     async getOldBookings(timestamp) {
         return await Booking.findAll({
             where: {
                 createdAt: { [Op.lt]: timestamp },
-                status: { [Op.notIn]: [BOOKED, CANCELLED] }
-            }
+                status: { [Op.in]: [INITIATED, PENDING] }
+            },
+            order: [['id', 'ASC']]
         });
-    }
-
-    /*
-     * cancelBookingsByIds
-     * Bulk UPDATE — cancels exactly the bookings identified by the given IDs.
-     * Called after getOldBookings so we cancel precisely what we selected,
-     * avoiding race conditions from using the time filter twice.
-     *
-     * Receives: ids (number[]) — array of booking primary keys
-     * Returns:  [ affectedRows ]
-     */
-    async cancelBookingsByIds(ids) {
-        return await Booking.update(
-            { status: CANCELLED },
-            {
-                where: {
-                    id: { [Op.in]: ids },
-                    status: { [Op.notIn]: [BOOKED, CANCELLED] } // safety: don't touch paid bookings
-                }
-            }
-        );
     }
 
     /*
      * getBookingsByUserId
      * Fetches all bookings for a given user, ordered newest first.
      * Used by the GET /my-bookings endpoint.
-     *
-     * Receives: userId (number)
-     * Returns:  array of Booking instances (may be empty)
      */
     async getBookingsByUserId(userId) {
         return await Booking.findAll({
@@ -143,31 +98,7 @@ class BookingRepository extends CrudRepository{
             order: [['createdAt', 'DESC']]
         });
     }
-
-    async cancelOldBookings(timestamp){
-        const response = await Booking.update(
-            { status: CANCELLED },
-            {
-                where: {
-                    [Op.and]:[
-                        {
-                            createdAt: { [Op.lt]: timestamp }  // older than cutoff
-                        },
-                        {
-                            status: {[Op.ne]:BOOKED}           // not already paid
-                        },
-                        {
-                            status:{[Op.ne]:CANCELLED}         // not already cancelled
-                        }
-                    ]
-                }
-            }
-        );
-        return response;
-    }
 }
-
-
 
 
 module.exports = BookingRepository;

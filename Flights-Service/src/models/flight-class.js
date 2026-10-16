@@ -27,7 +27,13 @@ module.exports = (sequelize, DataTypes) => {
       type: DataTypes.INTEGER,
       allowNull: false,
     },
+    // Seats still available. Never negative (CHECK chk_flightclasses_seats_nonneg).
     totalSeats: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+    },
+    // Seats offered when the cabin was listed; capacity - totalSeats = seats held in SeatReservations
+    capacity: {
       type: DataTypes.INTEGER,
       allowNull: false,
     },

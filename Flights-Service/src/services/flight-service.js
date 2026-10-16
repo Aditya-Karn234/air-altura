@@ -15,6 +15,22 @@ const flightRepository = new FlightRepository();
 // resolves immediately when the user clicks Select and sees the live detail page.
 const CACHE_TTL = 4 * 60 * 60;
 
+const DEFAULT_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 200;
+
+// ?limit and ?offset: whole numbers, limit capped at MAX_PAGE_SIZE
+function parsePage(filters){
+    const limit = filters.limit === undefined ? DEFAULT_PAGE_SIZE : Number(filters.limit);
+    const offset = filters.offset === undefined ? 0 : Number(filters.offset);
+    if(!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE){
+        throw new AppError(`limit must be a whole number between 1 and ${MAX_PAGE_SIZE}`, StatusCodes.BAD_REQUEST);
+    }
+    if(!Number.isInteger(offset) || offset < 0){
+        throw new AppError('offset must be a whole number of 0 or more', StatusCodes.BAD_REQUEST);
+    }
+    return { limit, offset };
+}
+
 /**
  * Validates the departure/arrival times and creates a new flight record in the database.
  * When the request body contains a seatClasses array the repository creates the Flight and
@@ -127,6 +143,11 @@ async function getAllFlights(filters){
         flightFilter.departureTime = { [Op.gt]: new Date() };
     }
 
+    // ?limit=50&offset=100 — every search is bounded. Without a limit, a search with no route
+    // filter loaded all ~162,000 upcoming flights with their cabins and ran the process out of
+    // memory, so one anonymous request could crash the service.
+    const page = parsePage(filters);
+
     // ?sort=price_ASC,departureTime_DESC
     if(filters.sort){
         const params = filters.sort.split(",");
@@ -145,7 +166,7 @@ async function getAllFlights(filters){
             // Redis down — fall through to DB
         }
 
-        const flights = await flightRepository.getAllFlights(flightFilter, classFilter, sortFilter);
+        const flights = await flightRepository.getAllFlights(flightFilter, classFilter, sortFilter, page);
 
         try {
             await Redis.set(cacheKey, JSON.stringify(flights), 'EX', CACHE_TTL);
@@ -182,43 +203,39 @@ async function getFlight(id){
 }
 
 /**
- * Delegates seat count update to the repository, which handles row locking and transactions.
- * Routes to the cabin-class seat update when seatClass is present (v2 bookings), or falls back
- * to the flight-level update for backward compatibility (v1 bookings / direct calls without class).
+ * Takes seats for a booking (PATCH /flights/:id/seats, called by the Booking Service).
+ * Idempotent per bookingId — see FlightRepository.reserveSeats.
  *
- * Called by:
- *  - Booking Service PATCH /flights/:id/seats after payment (dec=true) or cancellation (dec=false).
- *  - seat-restoration RabbitMQ subscriber on booking expiry / cancellation.
- *
- * @param {Object}  data           - Update payload.
- * @param {number}  data.flightId  - Primary key of the flight to update.
- * @param {number}  data.seats     - Number of seats to adjust.
- * @param {string}  [data.seatClass] - If present, updates FlightClasses.totalSeats for this cabin.
- * @param {boolean} [data.dec]     - true → decrement (default), false → increment.
- * @returns {Promise<Flight|FlightClass>} The updated instance reflecting the new seat count.
+ * @param {Object} data - { bookingId, flightId, seatClass, seats }
+ * @returns {Promise<{ reservation, replayed }>}
  */
-async function updateSeats(data){
+async function reserveSeats(data){
     try {
-        if(data.seatClass){
-            return await flightRepository.updateRemainingClassSeats(
-                data.flightId,
-                data.seatClass,
-                data.seats,
-                data.dec
-            );
-        }
-        return await flightRepository.updateRemainingSeats(data.flightId, data.seats, data.dec);
+        return await flightRepository.reserveSeats(data);
     } catch(error) {
         if(error instanceof AppError) throw error;
         throw new AppError('Cannot update data of the flight', StatusCodes.INTERNAL_SERVER_ERROR);
     }
 }
 
+/**
+ * Gives back a booking's seats (seat.restoration consumer). Idempotent per bookingId.
+ *
+ * Errors are rethrown as they are, so the consumer can tell a permanent failure (AppError,
+ * e.g. the cabin no longer exists) from a transient one (database unreachable).
+ *
+ * @param {Object} data - { bookingId, flightId, seatClass, seats }
+ * @returns {Promise<{ restored, reason? }>}
+ */
+async function releaseSeats(data){
+    return flightRepository.releaseSeats(data);
+}
 
 
 module.exports = {
     createFlight,
     getAllFlights,
     getFlight,
-    updateSeats
+    reserveSeats,
+    releaseSeats
 }

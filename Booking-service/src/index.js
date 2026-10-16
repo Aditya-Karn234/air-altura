@@ -16,6 +16,7 @@ const express = require('express');
 const { ServerConfig, Logger, RabbitMQ } = require('./config');
 const apiRoutes = require('./routes');
 const CRON = require('./utils/common/cron-jobs');
+const Outbox = require('./services/outbox-service');
 const { requestLogger } = require('./middlewares');
 const app = express();
 
@@ -34,9 +35,9 @@ app.use('/api', apiRoutes)
 app.listen(ServerConfig.PORT, async () => {
     Logger.info('Booking Service started', { port: Number(ServerConfig.PORT) });
 
-    await RabbitMQ.connectRabbitMQ();
-
-    // Start background cron jobs after RabbitMQ is connected
-    // cron needs getChannel() to publish seat restoration events
+    // The cron and the outbox relay don't need RabbitMQ to be up: events they produce wait in
+    // the outbox until the connection (retried in the background) is back.
     CRON();
+    Outbox.startRelay();
+    await RabbitMQ.startRabbitMQ();
 })

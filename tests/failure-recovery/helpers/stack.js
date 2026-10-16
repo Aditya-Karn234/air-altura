@@ -22,8 +22,14 @@ function compose(...args) {
     });
 }
 
+// Docker Desktop's port proxy can reset pooled host connections when a container is stopped or
+// started, so the first request after stopService/startService may fail with no response. Those
+// errors happen before the request reaches the app; retry once. (Calls that create something
+// send an Idempotency-Key, so even a retried request can't create it twice.)
+const CONNECTION_RESET = new Set(['ECONNRESET', 'UND_ERR_SOCKET', 'EPIPE']);
+
 async function request(baseUrl, method, path, { token, body, headers = {} } = {}) {
-    const res = await fetch(baseUrl + path, {
+    const send = () => fetch(baseUrl + path, {
         method,
         headers: {
             ...(body ? { 'Content-Type': 'application/json' } : {}),
@@ -32,6 +38,13 @@ async function request(baseUrl, method, path, { token, body, headers = {} } = {}
         },
         body: body ? JSON.stringify(body) : undefined,
     });
+    let res;
+    try {
+        res = await send();
+    } catch (err) {
+        if (!CONNECTION_RESET.has(err.cause?.code)) throw err;
+        res = await send();
+    }
     const text = await res.text();
     let parsed;
     try { parsed = JSON.parse(text); } catch { parsed = text; }
@@ -94,6 +107,7 @@ async function createBooking(user, flight) {
     const res = await gateway('POST', '/api/v1/booking', {
         token: user.token,
         body: { flightId: flight.flightId, noofSeats: 1, seatClass: flight.seatClass },
+        headers: { 'Idempotency-Key': randomUUID() },
     });
     assert.equal(res.status, 200, `create booking failed: ${JSON.stringify(res.body)}`);
     return res.body.data;
@@ -137,6 +151,29 @@ async function peekMessages(queue) {
 
 async function messagesForBooking(queue, bookingId) {
     return (await peekMessages(queue)).filter((m) => m.payload.bookingId === bookingId);
+}
+
+/*
+ * Publishes a raw message straight to a queue through the management API — used to inject
+ * duplicates and malformed messages that the services themselves would never send.
+ */
+async function publishRaw(queue, payload, headers = {}) {
+    const result = await rabbitApi('POST', '/exchanges/%2F/amq.default/publish', {
+        properties: { delivery_mode: 2, content_type: 'application/json', headers },
+        routing_key: queue,
+        payload: typeof payload === 'string' ? payload : JSON.stringify(payload),
+        payload_encoding: 'string',
+    });
+    assert.equal(result.routed, true, `message to ${queue} was not routed`);
+}
+
+// ---- MySQL ------------------------------------------------------------------------
+
+// Runs SQL inside the mysql container as root; returns rows as arrays of strings
+function mysqlQuery(sql) {
+    const output = compose('exec', '-T', 'mysql', 'sh', '-c',
+        'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -B -e "$1"', 'sh', sql);
+    return output.trim() ? output.trim().split(/\r?\n/).map((line) => line.split('\t')) : [];
 }
 
 // ---- Containers -------------------------------------------------------------------
@@ -191,6 +228,8 @@ module.exports = {
     queueStats,
     peekMessages,
     messagesForBooking,
+    publishRaw,
+    mysqlQuery,
     stopService,
     startService,
     restartCount,

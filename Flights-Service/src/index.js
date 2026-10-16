@@ -15,6 +15,8 @@ app.use('/api', apiRoutes)
 app.listen(ServerConfig.PORT, async () => {
     Logger.info('Flights Service started', { port: Number(ServerConfig.PORT) });
 
-    await RabbitMQ.connectRabbitMQ();
+    // Register the consumer first: it is attached whenever a channel exists, so a broker that
+    // is down at startup only delays seat restoration instead of disabling it.
     await subscribeSeatRestoration();
+    await RabbitMQ.startRabbitMQ();
 })

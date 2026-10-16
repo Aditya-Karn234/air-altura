@@ -231,11 +231,14 @@ module.exports = {
           const capacity = classCaps[seatClass];
           if (!capacity) continue; // A320/B737 have 0 first-class seats — skip
 
+          // Seats offered = what is still available in this simulated, partly sold cabin
+          const seatsOffered = Math.max(1, Math.floor(capacity * factor));
           flightClasses.push({
             flightId,
             seatClass,
             price:      Math.round(m.basePrice * CLASS_PRICE_MULTIPLIER[seatClass]),
-            totalSeats: Math.max(1, Math.floor(capacity * factor)),
+            totalSeats: seatsOffered,
+            capacity:   seatsOffered,
             createdAt: now,
             updatedAt: now,
           });

@@ -1,9 +1,12 @@
 const CrudRepository = require('./crud-repository.js');
-const { Flight, Airplane, Airport, City, FlightClass, FlightStop } = require('../models/index.js');
+const { Flight, Airplane, Airport, City, FlightClass, FlightStop, SeatReservation } = require('../models/index.js');
 const db = require('../models')
 const AppError = require('../utils/errors/app-error');
 const { StatusCodes } = require('http-status-codes');
-const { addRowLockOnFlights, addRowLockOnFlightClass } = require('./queries');
+const { QueryTypes } = require('sequelize');
+const { TAKE_SEATS, RETURN_SEATS } = require('./queries');
+const { ENUMS } = require('../utils/common');
+const { HELD, RELEASED } = ENUMS.RESERVATION_STATUS;
 
 class FlightRepository extends CrudRepository {
     constructor(){
@@ -24,12 +27,14 @@ class FlightRepository extends CrudRepository {
      * @param {Array}  sort         - Sequelize ORDER clause (e.g. [['price','ASC'],['departureTime','DESC']]).
      * @returns {Promise<Flight[]>} Array of Flight instances with nested associations.
      */
-    async getAllFlights(flightFilter, classFilter, sort){
+    async getAllFlights(flightFilter, classFilter, sort, { limit, offset } = {}){
         const hasClassFilter = Object.keys(classFilter).length > 0;
 
         const response = await Flight.findAll({
             where: flightFilter,
             order: sort,
+            limit,
+            offset,
             include: [
                 {
                     model: Airplane,
@@ -144,7 +149,8 @@ class FlightRepository extends CrudRepository {
                 flightId:   flight.id,
                 seatClass:  c.seatClass,
                 price:      c.price,
-                totalSeats: c.totalSeats
+                totalSeats: c.totalSeats,
+                capacity:   c.totalSeats
             }));
             await FlightClass.bulkCreate(classRows, { transaction });
 
@@ -157,78 +163,101 @@ class FlightRepository extends CrudRepository {
     }
 
     /**
-     * Atomically increments or decrements the totalSeats count for a flight.
-     * Uses a database transaction with a row-level lock (SELECT ... FOR UPDATE) to
-     * prevent race conditions when multiple booking requests arrive simultaneously.
+     * Takes seats for one booking. Idempotent per bookingId.
      *
-     * @param {number}  flightId - Primary key of the flight to update.
-     * @param {number}  seats    - Number of seats to add or subtract.
-     * @param {boolean} dec      - true → decrement (booking), false → increment (cancellation). Defaults to true.
-     * @returns {Promise<Flight>} The updated Flight instance reflecting the new seat count.
+     * In one transaction:
+     *  1. INSERT the SeatReservations row (bookingId is the primary key). A second request for
+     *     the same booking hits the key: if the seats are still held it is a replay and returns
+     *     without touching the count; if they were already released it is refused.
+     *  2. A single conditional UPDATE takes the seats only if enough are left. Zero rows
+     *     affected means sold out (or no such cabin), and the transaction rolls back, so the
+     *     reservation row disappears too. No separate lock or read is needed: the UPDATE is
+     *     atomic, and the CHECK constraint backs it up.
+     *
+     * @returns {{ reservation: SeatReservation, replayed: boolean }}
+     * @throws {AppError} 400 not enough seats, 404 no such cabin, 409 booking already released
      */
-    async updateRemainingSeats(flightId, seats, dec = true){
-        const transaction = await db.sequelize.transaction();
-        try {
-            await db.sequelize.query(addRowLockOnFlights(flightId), { transaction });
-
-            const flight = await Flight.findByPk(flightId, { transaction });
-
-            if(+dec){
-                await flight.decrement('totalSeats', { by: seats, transaction });
-            } else {
-                await flight.increment('totalSeats', { by: seats, transaction });
+    async reserveSeats({ bookingId, flightId, seatClass, seats }){
+        return db.sequelize.transaction(async (transaction) => {
+            try {
+                await SeatReservation.create(
+                    { bookingId, flightId, seatClass, seats, status: HELD },
+                    { transaction }
+                );
+            } catch (error) {
+                if (error.name !== 'SequelizeUniqueConstraintError') throw error;
+                const existing = await SeatReservation.findByPk(bookingId, { transaction });
+                if (existing && existing.status === HELD) {
+                    return { reservation: existing, replayed: true };
+                }
+                throw new AppError('The seats for this booking were already released', StatusCodes.CONFLICT);
             }
 
-            await transaction.commit();
-            await flight.reload();
-            return flight;
-        } catch(error) {
-            await transaction.rollback();
-            throw error;
-        }
+            const [, affectedRows] = await db.sequelize.query(TAKE_SEATS, {
+                replacements: { flightId, seatClass, seats },
+                type: QueryTypes.UPDATE,
+                transaction,
+            });
+
+            if (affectedRows === 0) {
+                const cabin = await FlightClass.findOne({ where: { flightId, seatClass }, transaction });
+                if (!cabin) {
+                    throw new AppError(`No ${seatClass} class found for flight ${flightId}`, StatusCodes.NOT_FOUND);
+                }
+                throw new AppError('Not enough seats available', StatusCodes.BAD_REQUEST);
+            }
+
+            const reservation = await SeatReservation.findByPk(bookingId, { transaction });
+            return { reservation, replayed: false };
+        });
     }
 
     /**
-     * Atomically increments or decrements the totalSeats count for a specific cabin class.
-     * Same locking pattern as updateRemainingSeats but targets FlightClasses instead of Flights,
-     * since seat inventory now lives at the cabin-class level.
+     * Gives back the seats held by one booking. Idempotent per bookingId.
      *
-     * @param {number}  flightId  - FK of the flight whose class is being updated.
-     * @param {string}  seatClass - Cabin class: 'economy' | 'premium-economy' | 'business' | 'first-class'.
-     * @param {number}  seats     - Number of seats to add or subtract.
-     * @param {boolean} dec       - true → decrement (booking), false → increment (cancellation). Defaults to true.
-     * @returns {Promise<FlightClass>} The updated FlightClass instance reflecting the new seat count.
+     * The amount, flight and cabin come from the reservation row, not from the caller, so a
+     * duplicate or malformed restoration message cannot add seats that were never taken.
+     *  - held      → increment the cabin and mark it released
+     *  - released  → already done (duplicate delivery, cancel racing the cron): no-op
+     *  - no row    → the seats were never taken (the reservation failed, or has not arrived
+     *                yet). Write a 'released' tombstone so a late reservation is refused.
+     *
+     * @returns {{ restored: boolean, reason?: string }}
      */
-    async updateRemainingClassSeats(flightId, seatClass, seats, dec = true){
-        const transaction = await db.sequelize.transaction();
-        try {
-            await db.sequelize.query(addRowLockOnFlightClass(flightId, seatClass), { transaction });
-
-            const flightClass = await FlightClass.findOne({
-                where: { flightId, seatClass },
-                transaction
+    async releaseSeats({ bookingId, flightId, seatClass, seats }){
+        return db.sequelize.transaction(async (transaction) => {
+            const existing = await SeatReservation.findByPk(bookingId, {
+                transaction,
+                lock: transaction.LOCK.UPDATE,
             });
 
-            if(!flightClass){
+            if (!existing) {
+                await SeatReservation.create(
+                    { bookingId, flightId, seatClass, seats, status: RELEASED },
+                    { transaction }
+                );
+                return { restored: false, reason: 'not_reserved' };
+            }
+            if (existing.status === RELEASED) {
+                return { restored: false, reason: 'already_released' };
+            }
+
+            const [, affectedRows] = await db.sequelize.query(RETURN_SEATS, {
+                replacements: { flightId: existing.flightId, seatClass: existing.seatClass, seats: existing.seats },
+                type: QueryTypes.UPDATE,
+                transaction,
+            });
+            if (affectedRows === 0) {
                 throw new AppError(
-                    `No ${seatClass} class found for flight ${flightId}`,
+                    `No ${existing.seatClass} class found for flight ${existing.flightId}`,
                     StatusCodes.NOT_FOUND
                 );
             }
 
-            if(+dec){
-                await flightClass.decrement('totalSeats', { by: seats, transaction });
-            } else {
-                await flightClass.increment('totalSeats', { by: seats, transaction });
-            }
-
-            await transaction.commit();
-            await flightClass.reload();
-            return flightClass;
-        } catch(error) {
-            await transaction.rollback();
-            throw error;
-        }
+            existing.status = RELEASED;
+            await existing.save({ transaction });
+            return { restored: true };
+        });
     }
 }
 

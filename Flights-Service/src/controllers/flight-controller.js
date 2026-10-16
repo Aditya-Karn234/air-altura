@@ -80,28 +80,29 @@ async function getFlight(req,res){
 
 /**
  * PATCH /api/v1/flights/:id/seats
- * Adjusts the totalSeats count on a flight — called by the Booking Service after payment
- * (dec=true to book seats) or after cancellation (dec=false to release seats).
- * Uses a row-level DB lock internally to prevent race conditions.
+ * Takes seats for one booking — called by the Booking Service when a booking is created.
+ * Idempotent per bookingId: repeating the call returns the same reservation without taking
+ * seats twice. Seats are given back only through the seat.restoration queue.
  *
- * Request body : { seats: <number>, dec?: <boolean> }
- * Response 200 : { success: true, data: <updated Flight> }
- * Response 400 : seats field missing (caught by validateUpdateSeatsRequest middleware).
- * Response 500 : unexpected database error.
+ * Request body : { bookingId: <int>, seats: <int>, seatClass: <cabin> }
+ * Response 200 : { success: true, data: { reservation, replayed } }
+ * Response 400 : invalid body, or not enough seats left
+ * Response 404 : the flight has no such cabin
+ * Response 409 : this booking's seats were already released
  */
 async function updateSeats(req,res){
     try {
-        const response = await FlightService.updateSeats({
-            flightId:  req.params.id,
-            seats:     req.body.seats,
-            dec:       req.body.dec,
-            seatClass: req.body.seatClass   // routes to class-level seat update when present
+        const response = await FlightService.reserveSeats({
+            bookingId: Number(req.body.bookingId),
+            flightId:  Number(req.params.id),
+            seats:     Number(req.body.seats),
+            seatClass: req.body.seatClass
         });
         SuccessResponse.data= response;
         return res.status(StatusCodes.OK).json(SuccessResponse)
     } catch (error) {
         ErrorResponse.error = error;
-        return res.status(error.statusCode).json(ErrorResponse);
+        return res.status(error.statusCode || StatusCodes.INTERNAL_SERVER_ERROR).json(ErrorResponse);
     }
 
 }

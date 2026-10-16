@@ -1,40 +1,31 @@
 // All raw SQL queries are centralised here to avoid raw strings scattered across repositories.
 // When a query needs to change, there is exactly one place to update it.
+//
+// Every value is a named replacement (:flightId), never string interpolation, so request
+// data can't change the SQL.
 
 /**
- * Generates a SELECT ... FOR UPDATE SQL statement targeting a single flight row.
+ * Takes `seats` from one cabin only if at least that many are left.
  *
- * The FOR UPDATE clause acquires an exclusive row-level lock inside the caller's transaction.
- * This prevents any other concurrent transaction from reading (with FOR UPDATE) or writing
- * that row until the lock is released, which eliminates double-booking race conditions.
- *
- * Must be executed within an active Sequelize transaction — pass {transaction} to the query call.
- *
- * @param {number} flightId - Primary key of the flight row to lock.
- * @returns {string} Raw SQL string ready to be passed to db.sequelize.query().
+ * The check and the decrement are one atomic statement, so two concurrent bookings for the
+ * last seat can't both succeed: the second sees 0 affected rows and is told it is sold out.
+ * Replacements: { flightId, seatClass, seats }
  */
-function addRowLockOnFlights(flightId){
-    return `SELECT * from Flights WHERE Flights.id = ${flightId} FOR UPDATE;`
-}
+const TAKE_SEATS = `
+    UPDATE FlightClasses
+    SET totalSeats = totalSeats - :seats, updatedAt = NOW()
+    WHERE flightId = :flightId AND seatClass = :seatClass AND totalSeats >= :seats`;
 
 /**
- * Generates a SELECT ... FOR UPDATE SQL statement targeting a single FlightClass row.
- *
- * Same locking semantics as addRowLockOnFlights but scoped to a specific cabin class,
- * since seat counts now live on FlightClasses rather than Flights.
- * Prevents double-booking when concurrent requests try to book the same class on the same flight.
- *
- * Must be executed within an active Sequelize transaction — pass {transaction} to the query call.
- *
- * @param {number} flightId   - Foreign key linking the FlightClass row to its Flight.
- * @param {string} seatClass  - Cabin class value: 'economy' | 'premium-economy' | 'business' | 'first-class'.
- * @returns {string} Raw SQL string ready to be passed to db.sequelize.query().
+ * Gives `seats` back to one cabin. Only called for a reservation that is still held.
+ * Replacements: { flightId, seatClass, seats }
  */
-function addRowLockOnFlightClass(flightId, seatClass){
-    return `SELECT * FROM FlightClasses WHERE FlightClasses.flightId = ${flightId} AND FlightClasses.seatClass = '${seatClass}' FOR UPDATE;`
-}
+const RETURN_SEATS = `
+    UPDATE FlightClasses
+    SET totalSeats = totalSeats + :seats, updatedAt = NOW()
+    WHERE flightId = :flightId AND seatClass = :seatClass`;
 
 module.exports = {
-    addRowLockOnFlights,
-    addRowLockOnFlightClass
+    TAKE_SEATS,
+    RETURN_SEATS
 }
