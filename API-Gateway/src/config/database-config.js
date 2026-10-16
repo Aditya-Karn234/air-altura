@@ -8,6 +8,14 @@ const config = {
     port:     parseInt(process.env.DB_PORT) || 3306,
     dialect:  process.env.DB_DIALECT || 'mysql',
     logging:  false,
+    // Explicit pool: Sequelize's default is 5 connections. DB_POOL_MAX x replicas must stay
+    // under MySQL's max_connections; acquire fails fast instead of queueing for a minute.
+    pool: {
+        max: parseInt(process.env.DB_POOL_MAX) || 10,
+        min: 0,
+        acquire: parseInt(process.env.DB_POOL_ACQUIRE_MS) || 10000,
+        idle: 10000,
+    },
 };
 
 module.exports = { development: config, production: config };

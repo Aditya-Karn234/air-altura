@@ -44,9 +44,15 @@ function logProxyErrors(target) {
     };
 }
 
+// A service that accepts the connection but never answers must not hold the client forever:
+// after PROXY_TIMEOUT_MS the gateway answers 504 (http-proxy-middleware's default handling).
+const PROXY_TIMEOUT_MS = parseInt(process.env.PROXY_TIMEOUT_MS) || 10000;
+const timeouts = { proxyTimeout: PROXY_TIMEOUT_MS, timeout: PROXY_TIMEOUT_MS };
+
 const flightsProxy = createProxyMiddleware({
     target: FLIGHTS_SERVICE,
     changeOrigin: true,
+    ...timeouts,
     ...restorePath,
     ...logProxyErrors(FLIGHTS_SERVICE),
 });
@@ -59,10 +65,12 @@ router.use('/cities', readOnly, rateLimiter, flightsProxy);
 const bookingProxy = createProxyMiddleware({
     target: BOOKING_SERVICE,
     changeOrigin: true,
+    ...timeouts,
     ...restorePath,
     ...logProxyErrors(BOOKING_SERVICE),
 });
 
-router.use('/booking', rateLimiter, authenticate, bookingProxy);
+// authenticate first, so the limiter can count per user instead of per IP
+router.use('/booking', authenticate, rateLimiter, bookingProxy);
 
 module.exports = router;

@@ -8,12 +8,41 @@ const { Op } = require('sequelize');
 const { Redis } = require('../config');
 const flightRepository = new FlightRepository();
 
-// Search results cached for 4 hours.
-// Results page shows only indicative "from" prices for discovery — seat counts
-// and live prices are on FlightDetailPage which always hits the DB directly.
-// The only stale "lie" is showing a possibly sold-out flight in results, which
-// resolves immediately when the user clicks Select and sees the live detail page.
+// Search results are cached in Redis.
+//  - A search for one route (?trips=BOM-DEL) is cached for 4 hours, under a key that includes
+//    that route's version. Any seat change on a flight of the route bumps the version
+//    (invalidateRouteCache), so the next search misses and reads live seat counts.
+//  - A search without a route can't be invalidated that way, so it is only cached for 60 s.
+//  - Flights that have departed since a result was cached are dropped on every read.
+// The flight detail page (GET /flights/:id) never uses the cache.
 const CACHE_TTL = 4 * 60 * 60;
+const UNROUTED_CACHE_TTL = 60;
+
+// Concurrent misses for the same key share one database query instead of each running it
+const inFlightSearches = new Map();
+
+function routeVersionKey(route) {
+    return `flights:route-version:${String(route).toUpperCase()}`;
+}
+
+function withoutDeparted(flights) {
+    const now = Date.now();
+    return flights.filter((f) => new Date(f.departureTime).getTime() > now);
+}
+
+/*
+ * invalidateRouteCache
+ * Called after a seat change commits. Best effort: if Redis is down the change still stands,
+ * and cached results expire with their TTL.
+ */
+async function invalidateRouteCache(flightId) {
+    try {
+        const route = await flightRepository.getRoute(flightId);
+        if (route) await Redis.incr(routeVersionKey(`${route.departureAirportId}-${route.arrivalAirportId}`));
+    } catch {
+        // Redis or the lookup failed — results for this route stay cached until they expire
+    }
+}
 
 const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 200;
@@ -156,25 +185,48 @@ async function getAllFlights(filters){
 
     try {
         // Cache key: stable JSON of the full filters object so that different param orders
-        // produce the same key (?trips=X&tripDate=Y == ?tripDate=Y&trips=X).
-        const cacheKey = `flights:search:${JSON.stringify(filters, Object.keys(filters).sort())}`;
+        // produce the same key (?trips=X&tripDate=Y == ?tripDate=Y&trips=X), plus the route's
+        // version so a seat change on the route makes older entries unreachable.
+        let version = 'na';
+        if (filters.trips) {
+            try {
+                version = (await Redis.get(routeVersionKey(filters.trips))) || '0';
+            } catch {
+                version = null;  // Redis down: skip the cache entirely
+            }
+        }
+        const cacheKey = `flights:search:v${version}:${JSON.stringify(filters, Object.keys(filters).sort())}`;
+        const ttl = filters.trips ? CACHE_TTL : UNROUTED_CACHE_TTL;
 
-        try {
-            const cached = await Redis.get(cacheKey);
-            if(cached) return JSON.parse(cached);
-        } catch {
-            // Redis down — fall through to DB
+        if (version !== null) {
+            try {
+                const cached = await Redis.get(cacheKey);
+                if(cached) return withoutDeparted(JSON.parse(cached));
+            } catch {
+                // Redis down — fall through to DB
+            }
         }
 
-        const flights = await flightRepository.getAllFlights(flightFilter, classFilter, sortFilter, page);
+        if (inFlightSearches.has(cacheKey)) return withoutDeparted(await inFlightSearches.get(cacheKey));
 
+        const search = (async () => {
+            const rows = await flightRepository.getAllFlights(flightFilter, classFilter, sortFilter, page);
+            const flights = rows.map((row) => (typeof row.toJSON === 'function' ? row.toJSON() : row));
+            if (version !== null) {
+                try {
+                    await Redis.set(cacheKey, JSON.stringify(flights), 'EX', ttl);
+                } catch {
+                    // Redis down — return result anyway
+                }
+            }
+            return flights;
+        })();
+        inFlightSearches.set(cacheKey, search);
         try {
-            await Redis.set(cacheKey, JSON.stringify(flights), 'EX', CACHE_TTL);
-        } catch {
-            // Redis down — return result anyway
+            return withoutDeparted(await search);
+        } finally {
+            inFlightSearches.delete(cacheKey);
         }
-
-        return flights;
     } catch(error) {
         if(error instanceof AppError) throw error;
         throw new AppError('Cannot Fetch data of all the Flights', StatusCodes.INTERNAL_SERVER_ERROR);
@@ -211,7 +263,9 @@ async function getFlight(id){
  */
 async function reserveSeats(data){
     try {
-        return await flightRepository.reserveSeats(data);
+        const result = await flightRepository.reserveSeats(data);
+        if (!result.replayed) await invalidateRouteCache(data.flightId);
+        return result;
     } catch(error) {
         if(error instanceof AppError) throw error;
         throw new AppError('Cannot update data of the flight', StatusCodes.INTERNAL_SERVER_ERROR);
@@ -228,7 +282,9 @@ async function reserveSeats(data){
  * @returns {Promise<{ restored, reason? }>}
  */
 async function releaseSeats(data){
-    return flightRepository.releaseSeats(data);
+    const result = await flightRepository.releaseSeats(data);
+    if (result.restored) await invalidateRouteCache(data.flightId);
+    return result;
 }
 
 

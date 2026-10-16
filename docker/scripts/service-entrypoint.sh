@@ -23,4 +23,5 @@ if [ -n "${SEED_CMD:-}" ]; then
   sh -lc "$SEED_CMD"
 fi
 
-exec sh -lc "${START_CMD:-npm start}"
+# The inner exec replaces the shell, so the app itself receives SIGTERM and can shut down cleanly
+exec sh -c "exec ${START_CMD:-node src/index.js}"

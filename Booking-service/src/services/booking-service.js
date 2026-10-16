@@ -28,6 +28,7 @@ const db = require('../models');
 const AppError = require('../utils/errors/app-error');
 const { StatusCodes } = require('http-status-codes');
 const Outbox = require('./outbox-service');
+const { CircuitBreaker } = require('../utils/circuit-breaker');
 
 // single shared instance of the repository used across all service functions
 const bookingRepository = new BookingRepository()
@@ -52,6 +53,15 @@ flightClient.interceptors.request.use((config) => {
 });
 
 
+// Opens after 5 consecutive Flights Service failures (network, timeout, 5xx) and refuses calls
+// for 30 s, so a broken Flights Service costs bookings a fast 503 instead of a timeout each.
+const flightBreaker = new CircuitBreaker({
+    name: 'Flights Service',
+    failureThreshold: parseInt(process.env.FLIGHT_BREAKER_THRESHOLD) || 5,
+    resetTimeoutMs: parseInt(process.env.FLIGHT_BREAKER_RESET_MS) || 30000,
+    onStateChange: (state) => Logger.log(state === 'open' ? 'error' : 'info', 'Flights Service circuit breaker', { state }),
+});
+
 function isPositiveInteger(value) {
     return Number.isInteger(Number(value)) && Number(value) > 0 && String(value).trim() !== '';
 }
@@ -74,12 +84,13 @@ function flightServiceMessage(error) {
  */
 async function reserveSeats({ bookingId, flightId, seats, seatClass }) {
     const body = { bookingId, seats, seatClass };
+    const patch = () => flightBreaker.exec(() => flightClient.patch(`/api/v1/flights/${flightId}/seats`, body));
     try {
-        return await flightClient.patch(`/api/v1/flights/${flightId}/seats`, body);
+        return await patch();
     } catch (error) {
-        if (isClientError(error)) throw error;
+        if (isClientError(error) || error.name === 'CircuitOpenError') throw error;
         Logger.warn('Seat reservation failed, retrying once', { bookingId, err: error });
-        return await flightClient.patch(`/api/v1/flights/${flightId}/seats`, body);
+        return await patch();
     }
 }
 
@@ -136,7 +147,7 @@ async function createBooking(data){
     // Step 2: live flight data (Flights Service wraps it as { success, message, data })
     let flightData;
     try {
-        const flight = await flightClient.get(`/api/v1/flights/${flightId}`);
+        const flight = await flightBreaker.exec(() => flightClient.get(`/api/v1/flights/${flightId}`));
         flightData = flight.data.data;
     } catch (error) {
         if (error.response?.status === StatusCodes.NOT_FOUND) {
@@ -373,5 +384,6 @@ cancelOldBookings,
 cancelUserBooking,
 getBookingsByUser,
 PAYMENT_WINDOW_MS,
-MAX_SEATS_PER_BOOKING
+MAX_SEATS_PER_BOOKING,
+flightBreaker
 }

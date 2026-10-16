@@ -81,7 +81,13 @@ async function assertStackIsUp() {
 
 async function registerUser() {
     const email = `recovery-${randomUUID()}@example.com`;
-    const res = await gateway('POST', '/api/v1/auth/register', { body: { email, password: 'recovery-test-pw' } });
+    let res = await gateway('POST', '/api/v1/auth/register', { body: { email, password: 'recovery-test-pw' } });
+    // Login/register have their own per-IP limit; wait out the window instead of failing
+    if (res.status === 429) {
+        const resetSeconds = Number(res.headers.get('ratelimit-reset')) || 60;
+        await new Promise((resolve) => setTimeout(resolve, (resetSeconds + 1) * 1000));
+        res = await gateway('POST', '/api/v1/auth/register', { body: { email, password: 'recovery-test-pw' } });
+    }
     assert.equal(res.status, 201, `register failed: ${JSON.stringify(res.body)}`);
     return { token: res.body.token, userId: res.body.userId, email };
 }

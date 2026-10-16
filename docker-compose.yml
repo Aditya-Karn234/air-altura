@@ -3,6 +3,9 @@ services:
     image: mysql:8.4
     container_name: air-altura-mysql
     restart: unless-stopped
+    # A transaction waiting on a row lock gives up after 10 s (default 50 s), so a stuck lock
+    # can't pin requests and pool connections for most of a minute.
+    command: ["mysqld", "--innodb-lock-wait-timeout=10"]
     # MYSQL_ROOT_PASSWORD comes from .env.docker. (A ${VAR:-default} here would override
     # the file: compose fills those from the shell, not from env_file.)
     env_file:
@@ -102,6 +105,7 @@ services:
       dockerfile: Flights-Service/Dockerfile
     container_name: air-altura-flights-service
     restart: unless-stopped
+    init: true
     depends_on:
       mysql:
         condition: service_healthy
@@ -126,12 +130,13 @@ services:
       REDIS_URL: redis://redis:6379
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       WAIT_FOR: mysql:3306,redis:6379,rabbitmq:5672
-      START_CMD: npm start
+      START_CMD: node src/index.js
     ports:
       # Localhost only: the gateway is the way in. Published for diagnose.sh and tests.
       - "127.0.0.1:${FLIGHTS_HOST_PORT:-3000}:3000"
     healthcheck:
-      test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(3000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
+      # /ready checks the database (and reports Redis/RabbitMQ), not just that the port is open
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -142,6 +147,7 @@ services:
       dockerfile: Booking-service/Dockerfile
     container_name: air-altura-booking-service
     restart: unless-stopped
+    init: true
     depends_on:
       mysql:
         condition: service_healthy
@@ -168,12 +174,13 @@ services:
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       WAIT_FOR: mysql:3306,redis:6379,rabbitmq:5672,flights-service:3000
       MIGRATE_CMD: npx sequelize-cli db:migrate --config src/config/config.js --migrations-path src/migrations --env development
-      START_CMD: npm start
+      START_CMD: node src/index.js
     ports:
       # Localhost only: the gateway is the way in. Published for diagnose.sh and tests.
       - "127.0.0.1:${BOOKING_HOST_PORT:-4000}:4000"
     healthcheck:
-      test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(4000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
+      # /ready checks the database (and reports Redis/RabbitMQ), not just that the port is open
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:4000/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -184,6 +191,7 @@ services:
       dockerfile: API-Gateway/Dockerfile
     container_name: air-altura-api-gateway
     restart: unless-stopped
+    init: true
     depends_on:
       mysql:
         condition: service_healthy
@@ -213,11 +221,12 @@ services:
       ALLOWED_ORIGIN: http://localhost:5173
       WAIT_FOR: mysql:3306,redis:6379,rabbitmq:5672,flights-service:3000,booking-service:4000
       MIGRATE_CMD: npx sequelize-cli db:migrate --config src/config/database-config.js --migrations-path src/migrations --env development
-      START_CMD: npm start
+      START_CMD: node src/index.js
     ports:
       - "${GATEWAY_HOST_PORT:-5000}:5000"
     healthcheck:
-      test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(5000,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"]
+      # /ready checks the database (and reports Redis/RabbitMQ), not just that the port is open
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:5000/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -228,6 +237,7 @@ services:
       dockerfile: Notifications-Service/Dockerfile
     container_name: air-altura-notifications-service
     restart: unless-stopped
+    init: true
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -237,7 +247,13 @@ services:
       NODE_ENV: development
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       WAIT_FOR: rabbitmq:5672
-      START_CMD: npm start
+      START_CMD: node src/index.js
+    healthcheck:
+      # Internal health port (not published): ready while the RabbitMQ channel is up
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:9100/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   frontend:
     build:

@@ -40,7 +40,7 @@ function scheduleCrons(){
      *   makePayment independently enforces the hard 10-minute cutoff at payment time,
      *   so no user ever actually gets more than 10 minutes regardless of cron timing.
      */
-    cron.schedule('*/5 * * * *', () => {
+    const expiry = cron.schedule('*/5 * * * *', () => {
         // Give each tick its own ID so the seat.restoration events it publishes can be traced
         return runWithRequestId(`cron-${randomUUID()}`, async () => {
             const cancelled = await BookingService.cancelOldBookings();
@@ -52,7 +52,7 @@ function scheduleCrons(){
      * Expired idempotency keys — hourly. Keys are honoured for 24 h; after that the rows are
      * only clutter (and claim() treats an expired row as free anyway).
      */
-    cron.schedule('17 * * * *', () => {
+    const purge = cron.schedule('17 * * * *', () => {
         return runWithRequestId(`cron-${randomUUID()}`, async () => {
             try {
                 const purged = await IdempotencyRepository.purgeExpired();
@@ -62,6 +62,9 @@ function scheduleCrons(){
             }
         });
     });
+
+    // Returned so graceful shutdown can stop them
+    return [expiry, purge];
 }
 
 module.exports = scheduleCrons;

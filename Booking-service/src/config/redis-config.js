@@ -1,11 +1,17 @@
 const Redis = require('ioredis');
+
+// Fail fast when Redis is down: callers treat Redis as optional (cache, idempotency fast path,
+// blacklist), so a command should give up after a second instead of queueing through ~20
+// reconnect attempts while the request waits.
+const FAST_FAIL = { maxRetriesPerRequest: 1, connectTimeout: 2000, commandTimeout: 1000 };
 const Logger = require('./logger-config');
 
 const client = process.env.REDIS_URL
-    ? new Redis(process.env.REDIS_URL)
+    ? new Redis(process.env.REDIS_URL, FAST_FAIL)
     : new Redis({
         host: process.env.REDIS_HOST || 'localhost',
         port: parseInt(process.env.REDIS_PORT) || 6379,
+        ...FAST_FAIL,
     });
 
 client.on('connect', () => Logger.info('Redis connected'));

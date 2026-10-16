@@ -162,6 +162,11 @@ class FlightRepository extends CrudRepository {
         }
     }
 
+    // The flight's route (airport codes), used to invalidate cached searches for it
+    async getRoute(flightId){
+        return Flight.findByPk(flightId, { attributes: ['departureAirportId', 'arrivalAirportId'] });
+    }
+
     /**
      * Takes seats for one booking. Idempotent per bookingId.
      *
