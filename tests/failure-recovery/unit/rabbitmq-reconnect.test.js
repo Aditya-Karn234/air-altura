@@ -19,9 +19,11 @@ class FakeChannel extends EventEmitter {
     async assertQueue(name, options) { this.queues.push({ name, options }); }
     async prefetch() {}
     async consume(queue, handler) { this.consumers.push({ queue, handler }); }
-    sendToQueue(queue, content, options) {
+    sendToQueue(queue, content, options, cb) {
         if (this.connection.closed) throw new Error('Channel closed');
         this.sent.push({ queue, payload: JSON.parse(content.toString()), options });
+        // Confirm channel: the broker acks (or nacks) asynchronously
+        if (cb) setImmediate(() => cb(this.connection.nackPublishes ? new Error('message nacked') : null));
         return true;
     }
 }
@@ -36,6 +38,9 @@ class FakeConnection extends EventEmitter {
         const channel = new FakeChannel(this);
         this.channels.push(channel);
         return channel;
+    }
+    async createConfirmChannel() {
+        return this.createChannel();
     }
     async close() {
         if (this.closed) throw new Error('Connection closed');
@@ -71,8 +76,16 @@ function fakeAmqp() {
 
 const SERVICES = [
     { dir: 'Booking-service', queues: ['seat.restoration', 'booking.confirmed'] },
-    { dir: 'Flights-Service', queues: ['seat.restoration'] },
-    { dir: 'Notifications-Service', queues: ['booking.confirmed'] },
+    {
+        dir: 'Flights-Service',
+        queues: ['seat.restoration', 'seat.restoration.retry.1', 'seat.restoration.retry.2',
+            'seat.restoration.retry.3', 'seat.restoration.dead'],
+    },
+    {
+        dir: 'Notifications-Service',
+        queues: ['booking.confirmed', 'booking.confirmed.retry.1', 'booking.confirmed.retry.2',
+            'booking.confirmed.retry.3', 'booking.confirmed.dead'],
+    },
 ];
 
 function load(dir) {
@@ -185,5 +198,84 @@ describe('RabbitMQ publish (Booking-service)', () => {
 
         rabbit.publish('seat.restoration', { bookingId: 2 });
         assert.equal(amqp.current.channels[0].sent.length, 1);
+    });
+});
+
+for (const dir of ['Booking-service', 'Flights-Service', 'Notifications-Service']) {
+    describe(`RabbitMQ startup (${dir})`, () => {
+        it('keeps retrying in the background when the broker is down at startup, instead of throwing', async () => {
+            const { rabbit, amqp } = load(dir);
+            amqp.brokerDown = true;
+
+            await rabbit.startRabbitMQ();  // must not throw
+            await waitFor(() => amqp.connectAttempts >= 3, { description: 'startup retries' });
+
+            let setups = 0;
+            await rabbit.registerConsumer(async () => { setups++; });
+            assert.equal(setups, 0, 'no channel yet');
+
+            amqp.brokerDown = false;
+            await waitFor(() => rabbit.isConnected(), { description: 'late connect' });
+            assert.equal(setups, 1, 'a consumer registered before the broker came up is attached once it does');
+        });
+
+        it('stops reconnecting after closeRabbitMQ (graceful shutdown)', async () => {
+            const { rabbit, amqp } = load(dir);
+            await rabbit.connectRabbitMQ();
+
+            await rabbit.closeRabbitMQ();
+            const attempts = amqp.connectAttempts;
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            assert.equal(amqp.connectAttempts, attempts);
+            assert.equal(rabbit.isConnected(), false);
+        });
+    });
+}
+
+describe('seat.restoration retry topology (Flights-Service)', () => {
+    it('declares delay queues that dead-letter back to seat.restoration, and a dead-letter queue', async () => {
+        const { rabbit, amqp } = load('Flights-Service');
+        await rabbit.connectRabbitMQ();
+
+        const byName = Object.fromEntries(amqp.current.channels[0].queues.map((q) => [q.name, q.options]));
+        assert.deepEqual(byName['seat.restoration'], { durable: true }, 'main queue arguments unchanged');
+        assert.deepEqual(byName['seat.restoration.retry.1'].arguments, {
+            'x-message-ttl': 5000,
+            'x-dead-letter-exchange': '',
+            'x-dead-letter-routing-key': 'seat.restoration',
+        });
+        assert.equal(byName['seat.restoration.retry.3'].arguments['x-message-ttl'], 300000);
+        assert.deepEqual(byName['seat.restoration.dead'], { durable: true });
+    });
+});
+
+describe('RabbitMQ publishConfirmed (Booking-service)', () => {
+    it('resolves once the broker confirms, with the given headers on the message', async () => {
+        const { rabbit, amqp } = load('Booking-service');
+        await rabbit.connectRabbitMQ();
+
+        await rabbit.publishConfirmed('booking.confirmed', { bookingId: 3 }, { 'x-request-id': 'req-9' });
+
+        const [sent] = amqp.current.channels[0].sent;
+        assert.equal(sent.options.persistent, true);
+        assert.equal(sent.options.headers['x-request-id'], 'req-9');
+    });
+
+    it('rejects when the broker nacks, so the outbox keeps the event', async () => {
+        const { rabbit, amqp } = load('Booking-service');
+        await rabbit.connectRabbitMQ();
+        amqp.current.nackPublishes = true;
+
+        await assert.rejects(rabbit.publishConfirmed('seat.restoration', { bookingId: 4 }), /nacked/);
+    });
+
+    it('rejects while disconnected', async () => {
+        const { rabbit, amqp } = load('Booking-service');
+        await rabbit.connectRabbitMQ();
+        amqp.brokerDown = true;
+        amqp.current.kill();
+
+        await assert.rejects(rabbit.publishConfirmed('seat.restoration', { bookingId: 5 }), /not initialized/);
+        await rabbit.closeRabbitMQ();  // stop the reconnect loop so the test process can exit
     });
 });

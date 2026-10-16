@@ -14,16 +14,12 @@ const { RabbitMQ, Logger } = require('./config');
 const { subscribeBookingConfirmed } = require('./subscribers/booking-confirmed');
 
 async function start() {
-    try {
-        await RabbitMQ.connectRabbitMQ();
+    // Register the consumer first: it is attached whenever a channel exists, so a broker that
+    // is down at startup delays emails instead of stopping the service.
+    await subscribeBookingConfirmed();
+    await RabbitMQ.startRabbitMQ();
 
-        await subscribeBookingConfirmed();
-
-        Logger.info('Notifications Service running');
-    } catch (err) {
-        Logger.error('Failed to start Notifications Service', { err });
-        process.exit(1);
-    }
+    Logger.info('Notifications Service running');
 }
 
 start();

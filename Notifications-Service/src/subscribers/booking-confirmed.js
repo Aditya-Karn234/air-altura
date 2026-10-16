@@ -1,32 +1,100 @@
 const { Resend } = require('resend');
 const { ServerConfig, RabbitMQ, Logger } = require('../config');
 const { REQUEST_ID_HEADER, resolveRequestId, runWithRequestId } = require('../utils/request-context');
+const { retryOrDeadLetter, attemptOf } = require('../utils/message-retry');
+const { RETRY_DELAYS_MS } = require('../utils/retry-delays');
 
 const resend = new Resend(ServerConfig.RESEND_API_KEY);
+
+const QUEUE = 'booking.confirmed';
+const MAX_ATTEMPTS = parseInt(process.env.EMAIL_MAX_ATTEMPTS) || 5;
+const PREFETCH = parseInt(process.env.NOTIFICATIONS_PREFETCH) || 5;
+
+// Resend errors that a later attempt can fix. Anything else (bad API key, invalid address,
+// quota used up) goes straight to booking.confirmed.dead for a person to look at.
+const TRANSIENT_RESEND_ERRORS = new Set([
+    'rate_limit_exceeded',
+    'concurrent_idempotent_requests',
+    'application_error',
+    'internal_server_error',
+]);
+
+class EmailSendError extends Error {
+    constructor(resendError) {
+        super(resendError.message || 'Unknown Resend error');
+        this.name = 'EmailSendError';
+        this.code = resendError.name;
+        this.statusCode = resendError.statusCode;
+        this.transient = TRANSIENT_RESEND_ERRORS.has(resendError.name)
+            || resendError.statusCode == null
+            || resendError.statusCode >= 500;
+    }
+}
+
+class InvalidMessageError extends Error {}
+
+function redact(text, email) {
+    const value = String(text ?? '');
+    return email ? value.split(email).join('[email]') : value;
+}
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+}
+
+const CABIN_LABELS = {
+    'economy': 'Economy',
+    'premium-economy': 'Premium Economy',
+    'business': 'Business',
+    'first-class': 'First Class',
+};
+
+function renderConfirmation({ bookingId, flightId, totalCost, seatClass, noOfSeats }) {
+    const rows = [
+        ['Booking ID', bookingId],
+        ['Flight ID', flightId],
+        seatClass ? ['Cabin', CABIN_LABELS[seatClass] || seatClass] : null,
+        noOfSeats ? ['Seats', noOfSeats] : null,
+        ['Amount Paid', `₹${totalCost}`],
+    ].filter(Boolean);
+
+    // Every value is escaped: the payload comes off a queue, so treat it as untrusted text
+    return `
+        <h2>Booking Confirmed</h2>
+        <p>Hi, your flight booking has been confirmed.</p>
+        <ul>
+            ${rows.map(([label, value]) => `<li><strong>${label}:</strong> ${escapeHtml(value)}</li>`).join('\n            ')}
+        </ul>
+        <p>Have a great flight!</p>
+    `;
+}
 
 /*
  * subscribeBookingConfirmed
  *
- * Consumes messages from the 'booking.confirmed' queue published by the Booking Service
- * after a successful payment. For each message:
+ * Consumes messages from the 'booking.confirmed' queue, published (through the Booking
+ * Service's outbox) after a successful payment. For each message:
  *
- *  1. Parse the event payload { bookingId, userId, email, flightId, totalCost }
- *  2. Send a booking confirmation email via Resend — email comes from the payload
- *     (forwarded by the API Gateway from the JWT so no DB lookup needed)
- *  3. ack the message on success so RabbitMQ removes it from the queue
- *  4. nack (requeue: false) on failure — logs the error, discards the message
- *     to avoid infinite retry loops on bad payloads.
+ *  1. Parse and validate { bookingId, email, flightId, totalCost, seatClass?, noOfSeats? }
+ *  2. Send the confirmation through Resend with the idempotency key booking-confirmed/<bookingId>,
+ *     so a redelivered or re-published event does not send a second email (Resend keeps the
+ *     key for 24 hours)
+ *  3. ack on success
  *
- * prefetch(1): process one message at a time so a slow email send
- * doesn't cause unbounded memory growth from queued messages.
+ * On failure, nothing is silently discarded any more:
+ *  - invalid message or a permanent Resend error → booking.confirmed.dead
+ *  - network error, rate limit, Resend 5xx       → retried after 10 s, 60 s, then every 5 min,
+ *                                                  up to EMAIL_MAX_ATTEMPTS, then dead-lettered
+ *
+ * prefetch: up to NOTIFICATIONS_PREFETCH sends in flight per instance (default 5).
  */
 async function subscribeBookingConfirmed() {
-    // registerConsumer re-runs this after every RabbitMQ reconnect
+    // registerConsumer runs this on every (re)connect, including a connect that happens later
     await RabbitMQ.registerConsumer(async (channel) => {
-        // Process one message at a time
-        await channel.prefetch(1);
+        await channel.prefetch(PREFETCH);
 
-        await channel.consume('booking.confirmed', (msg) => {
+        await channel.consume(QUEUE, (msg) => {
             if (!msg) return;
             return handleBookingConfirmed(channel, msg);
         });
@@ -46,54 +114,53 @@ function handleBookingConfirmed(channel, msg) {
     return runWithRequestId(requestId, () => processBookingConfirmed(channel, msg));
 }
 
-async function processBookingConfirmed(channel, msg) {
+function parseEvent(msg) {
     let payload;
     try {
         payload = JSON.parse(msg.content.toString());
-    } catch (err) {
-        Logger.error('Failed to parse booking.confirmed message, discarding', { err });
-        channel.nack(msg, false, false);
-        return;
+    } catch {
+        throw new InvalidMessageError('message is not valid JSON');
     }
+    if (!payload?.email) throw new InvalidMessageError('booking.confirmed has no email');
+    if (!payload.bookingId) throw new InvalidMessageError('booking.confirmed has no bookingId');
+    return payload;
+}
 
-    const { bookingId, email, flightId, totalCost } = payload;
-
-    if (!email) {
-        Logger.error('booking.confirmed has no email, discarding', { bookingId });
-        channel.nack(msg, false, false);
-        return;
-    }
-
+async function processBookingConfirmed(channel, msg) {
+    let payload;
     try {
-        // Send confirmation email via Resend
+        payload = parseEvent(msg);
+
         const result = await resend.emails.send({
             from: ServerConfig.FROM_EMAIL,
-            to: email,
+            to: payload.email,
             subject: 'Your booking is confirmed!',
-            html: `
-                <h2>Booking Confirmed</h2>
-                <p>Hi, your flight booking has been confirmed.</p>
-                <ul>
-                    <li><strong>Booking ID:</strong> ${bookingId}</li>
-                    <li><strong>Flight ID:</strong> ${flightId}</li>
-                    <li><strong>Amount Paid:</strong> ₹${totalCost}</li>
-                </ul>
-                <p>Have a great flight!</p>
-            `,
-        });
+            html: renderConfirmation(payload),
+        }, { idempotencyKey: `booking-confirmed/${payload.bookingId}` });
 
-        if (result?.error) {
-            throw new Error(result.error.message || 'Unknown Resend error');
-        }
+        // Resend reports API errors in the result instead of throwing
+        if (result?.error) throw new EmailSendError(result.error);
 
-        Logger.info('Confirmation email sent', { bookingId });
+        Logger.info('Confirmation email sent', { bookingId: payload.bookingId, attempt: attemptOf(msg) });
         channel.ack(msg);
     } catch (err) {
-        // nack without requeue — avoid infinite loops on persistent failures
-        // (e.g. Resend API down, invalid email). The message is discarded.
-        Logger.error('Failed to send confirmation email, discarding message', { bookingId, err });
-        channel.nack(msg, false, false);
+        const transient = !(err instanceof InvalidMessageError) && (!(err instanceof EmailSendError) || err.transient);
+        // Never log the address — only the booking ID. Provider messages can echo it, so strip it.
+        const message = redact(err.message, payload?.email);
+        const outcome = retryOrDeadLetter(channel, msg, {
+            queue: QUEUE,
+            delaysMs: RETRY_DELAYS_MS,
+            maxAttempts: MAX_ATTEMPTS,
+            permanent: !transient,
+            reason: err.code ? `${err.code}: ${message}` : message,
+        });
+        Logger.log(outcome.action === 'retry' ? 'warn' : 'error', `Failed to send confirmation email (${outcome.action})`, {
+            bookingId: payload?.bookingId,
+            attempt: outcome.attempt,
+            target: outcome.target,
+            err: { name: err.name, code: err.code, statusCode: err.statusCode, message },
+        });
     }
 }
 
-module.exports = { subscribeBookingConfirmed, handleBookingConfirmed };
+module.exports = { subscribeBookingConfirmed, handleBookingConfirmed, escapeHtml, renderConfirmation };
