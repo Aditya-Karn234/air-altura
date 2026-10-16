@@ -24,14 +24,15 @@
 
 const express = require('express');
 const { BookingController } = require('../../controllers');
-const { idempotencyMiddleware } = require('../../middlewares');
+const { idempotency } = require('../../middlewares');
 const router = express.Router();
 
-router.post('/', BookingController.createBooking);
+// Booking creation accepts an optional Idempotency-Key, so a double-click on "Book"
+// creates one booking instead of two that both hold seats
+router.post('/', idempotency({ required: false }), BookingController.createBooking);
 
-// makePayment is protected by idempotency middleware
-// Client must send a unique Idempotency-Key header (UUID) with every payment request
-router.post('/payment', idempotencyMiddleware, BookingController.makePayment);
+// makePayment requires a unique Idempotency-Key header (UUID) with every payment request
+router.post('/payment', idempotency({ required: true }), BookingController.makePayment);
 
 router.post('/cancel', BookingController.cancelUserBooking);
 

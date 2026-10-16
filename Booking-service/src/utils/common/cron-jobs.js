@@ -13,7 +13,7 @@
  *    BookingService.cancelOldBookings undefined. Importing directly in index.js breaks the cycle.
  *
  * Current jobs:
- *   - Every 2 minutes: cancel all abandoned/pending bookings older than 5 minutes
+ *   - Every 5 minutes: cancel unpaid bookings older than the 10-minute payment window
  */
 
 const cron = require('node-cron');
@@ -22,6 +22,7 @@ const Logger = require('../../config/logger-config');
 const { runWithRequestId } = require('../request-context');
 
 const {BookingService} = require('../../services/');
+const IdempotencyRepository = require('../../repositories/idempotency-repository');
 
 function scheduleCrons(){
 
@@ -42,8 +43,23 @@ function scheduleCrons(){
     cron.schedule('*/5 * * * *', () => {
         // Give each tick its own ID so the seat.restoration events it publishes can be traced
         return runWithRequestId(`cron-${randomUUID()}`, async () => {
-            const response = await BookingService.cancelOldBookings();
-            Logger.info('Abandoned booking cleanup finished', { cancelled: response?.[0] ?? 0 });
+            const cancelled = await BookingService.cancelOldBookings();
+            Logger.info('Abandoned booking cleanup finished', { cancelled });
+        });
+    });
+
+    /*
+     * Expired idempotency keys — hourly. Keys are honoured for 24 h; after that the rows are
+     * only clutter (and claim() treats an expired row as free anyway).
+     */
+    cron.schedule('17 * * * *', () => {
+        return runWithRequestId(`cron-${randomUUID()}`, async () => {
+            try {
+                const purged = await IdempotencyRepository.purgeExpired();
+                if (purged) Logger.info('Purged expired idempotency keys', { purged });
+            } catch (err) {
+                Logger.error('Idempotency key purge failed', { err });
+            }
         });
     });
 }

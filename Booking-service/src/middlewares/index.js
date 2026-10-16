@@ -1,4 +1,4 @@
 module.exports = {
-    idempotencyMiddleware: require('./idempotency'),
+    idempotency: require('./idempotency'),
     requestLogger: require('./request-logger').requestLogger
 }

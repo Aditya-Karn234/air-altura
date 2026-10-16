@@ -41,6 +41,8 @@ export default function BookingPage() {
   const pricePerSeat  = selectedClass?.price ?? flight?.price ?? 0;
   const totalCost     = state?.totalCost     ?? pricePerSeat * travellers;
 
+  // One key per booking page: a double-click or retried request creates one booking, not two
+  const [idempotencyKey]      = useState(() => crypto.randomUUID());
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState(null);
 
@@ -58,7 +60,7 @@ export default function BookingPage() {
         flightId:  flight.id,
         noofSeats: travellers,
         seatClass,
-      });
+      }, { headers: { 'Idempotency-Key': idempotencyKey } });
       const booking = data.data;
       navigate('/payment', { state: { booking, flight, travellers, seatClass, totalCost } });
     } catch (err) {

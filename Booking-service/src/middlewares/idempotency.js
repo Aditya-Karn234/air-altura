@@ -1,114 +1,153 @@
 /*
  * Idempotency Middleware
  *
- * Protects state-changing endpoints (e.g. makePayment) from being executed
- * more than once for the same logical request — even if the client retries
- * due to a network timeout, double-click, or frontend bug.
+ * Protects state-changing endpoints from being executed more than once for the same logical
+ * request — a client retry after a timeout, a double-click, or a frontend bug.
  *
  * How it works:
- *  1. Client generates a UUID before making the request and sends it as:
- *       Idempotency-Key: <uuid>
- *  2. Middleware atomically claims the key in Redis (SET NX) with an IN_PROGRESS marker.
- *     - Claim WON          → let request through, intercept the response:
- *                              2xx  → cache { statusCode, body } for 24hrs
- *                              else → release the key so the client can retry
- *     - Key IN_PROGRESS    → another request with this key is still running → 409
- *     - Key has a result   → return the cached response immediately, skip handler
+ *  1. The client generates a UUID before the request and sends it as `Idempotency-Key: <uuid>`.
+ *  2. Completed responses are cached in Redis; a retry is answered from there when possible.
+ *  3. Otherwise the key is claimed in MySQL (IdempotencyKeys, unique per user + endpoint + key):
+ *     - claim won              → run the handler and capture its response:
+ *                                  2xx  → store { status, body } for 24 h (MySQL, then Redis)
+ *                                  else → delete the claim so the client can fix and retry
+ *     - another request running → 409 with Retry-After: 1
+ *     - already completed       → replay the stored response (X-Request-Cached: true)
+ *     - same key, different body → 422
  *
- * Why an atomic claim instead of GET-then-SET:
- *  - Two concurrent retries (double-click) would both see "no key" with a plain GET,
- *    both run the payment, and both publish booking.confirmed. SET NX lets exactly one win.
+ * Why MySQL and not only Redis:
+ *  - With keys only in Redis, a Redis outage meant either refusing payments or running them
+ *    unprotected (it used to fail open). MySQL is already required to take a payment, so
+ *    storing the key there costs no extra availability. If MySQL is down this middleware
+ *    answers 503 — the payment couldn't have been recorded anyway.
  *
- * Why the key is scoped by user:
- *  - Without it, a user who reused another user's key would be served that user's response.
+ * Why the claim has a short lease (lockedUntil):
+ *  - If the process dies mid-request, the claim frees itself after IN_PROGRESS_LEASE_SECONDS
+ *    instead of blocking retries for 24 h. A retry after that re-runs the handler, which is
+ *    safe because makePayment itself does nothing for an already booked booking.
  *
- * Why 24 hours TTL:
- *  - Retries for a payment almost never happen after 24 hours.
- *  - Keeps Redis memory bounded — keys expire automatically.
- *
- * Why the in-progress marker has a short TTL:
- *  - If the process dies mid-request, the key frees itself instead of blocking retries for 24hrs.
+ * Why the key is scoped by user and endpoint:
+ *  - A user who reused another user's key must not be served that user's response, and one
+ *    key sent to two endpoints must not collide.
  *
  * Why we intercept res.json:
- *  - Express doesn't expose a built-in "after response" hook.
- *  - We wrap res.json so we can capture the status code and body
- *    at the exact moment the handler sends its response, then store it.
+ *  - Express doesn't expose an "after response" hook, so res.json is wrapped to capture the
+ *    status and body at the moment the handler sends them.
  */
 
+const { createHash } = require('node:crypto');
 const { RedisClient, Logger } = require('../config');
+const IdempotencyRepository = require('../repositories/idempotency-repository');
 
-const IN_PROGRESS = '__in_progress__';
-const IN_PROGRESS_TTL_SECONDS = 60;
+const IN_PROGRESS_LEASE_SECONDS = 60;
 const RESULT_TTL_SECONDS = 86400;
+const VALID_KEY = /^[A-Za-z0-9._:-]{1,255}$/;
 
-async function idempotencyMiddleware(req, res, next) {
-    const key = req.headers['idempotency-key'];
-
-    // If no key provided, reject the request — the client must supply one
-    if (!key) {
-        return res.status(400).json({
-            message: 'Idempotency-Key header is required for this endpoint'
-        });
-    }
-
-    const redisKey = `idempotency:${req.headers['x-user-id'] || 'anonymous'}:${key}`;
-
-    let claimed;
-    try {
-        claimed = await RedisClient.set(redisKey, IN_PROGRESS, 'EX', IN_PROGRESS_TTL_SECONDS, 'NX');
-
-        if (!claimed) {
-            const cached = await RedisClient.get(redisKey);
-
-            // cached is null only if the marker expired between SET and GET; treat it as in progress
-            if (cached === IN_PROGRESS || cached === null) {
-                Logger.warn('Idempotent request already in progress', { idempotencyKey: key });
-                res.set('Retry-After', '1');
-                return res.status(409).json({
-                    message: 'A request with this Idempotency-Key is already being processed'
-                });
-            }
-
-            // We've seen this key before — return the original response
-            const { statusCode, body } = JSON.parse(cached);
-            Logger.info('Replaying cached idempotent response', { idempotencyKey: key, statusCode });
-            res.set('X-Request-Cached', 'true');
-            return res.status(statusCode).json(body);
-        }
-    } catch (error) {
-        // If Redis is down, fail open — let the request through
-        // A Redis outage should not bring down the payment endpoint
-        Logger.error('Idempotency middleware Redis error, failing open', { idempotencyKey: key, err: error });
-        return next();
-    }
-
-    // Claim won — intercept res.json to capture the response
-    const originalJson = res.json.bind(res);
-    res.json = async (body) => {
-        // Snapshot now: controllers reuse shared response objects, which another
-        // request could mutate while we await Redis below.
-        const snapshot = JSON.parse(JSON.stringify(body));
-        try {
-            // Only cache successful responses (2xx)
-            // Failed requests should NOT be cached — client must be able to retry
-            // with the same key after fixing the issue (e.g. wrong totalCost)
-            if (res.statusCode >= 200 && res.statusCode < 300) {
-                await RedisClient.set(
-                    redisKey,
-                    JSON.stringify({ statusCode: res.statusCode, body: snapshot }),
-                    'EX',
-                    RESULT_TTL_SECONDS
-                );
-            } else {
-                await RedisClient.del(redisKey);
-            }
-        } catch (error) {
-            Logger.error('Failed to store idempotent response', { idempotencyKey: key, err: error });
-        }
-        return originalJson(snapshot);
-    };
-
-    next();
+function hashBody(body) {
+    return createHash('sha256').update(JSON.stringify(body ?? {})).digest('hex');
 }
 
-module.exports = idempotencyMiddleware;
+function replay(res, { statusCode, body }) {
+    res.set('X-Request-Cached', 'true');
+    return res.status(statusCode).json(body);
+}
+
+/*
+ * idempotency({ required })
+ *   required: true  → requests without Idempotency-Key are rejected (payment)
+ *   required: false → requests without one pass through unprotected (booking creation)
+ */
+function idempotency({ required = true } = {}) {
+    return async function idempotencyMiddleware(req, res, next) {
+        const key = req.headers['idempotency-key'];
+
+        if (!key) {
+            if (!required) return next();
+            return res.status(400).json({ message: 'Idempotency-Key header is required for this endpoint' });
+        }
+        if (!VALID_KEY.test(key)) {
+            return res.status(400).json({ message: 'Idempotency-Key must be 1-255 letters, digits, ".", "_", ":" or "-"' });
+        }
+
+        const userId = String(req.headers['x-user-id'] || 'anonymous');
+        const scope = `${req.method} ${req.baseUrl}${req.path}`;
+        const requestHash = hashBody(req.body);
+        const ids = { userId, scope, idempotencyKey: key };
+        const cacheKey = `idempotency:${userId}:${scope}:${key}`;
+
+        // Fast path: a completed response cached in Redis
+        try {
+            const cached = await RedisClient.get(cacheKey);
+            if (cached) {
+                const stored = JSON.parse(cached);
+                if (stored.requestHash !== requestHash) {
+                    return res.status(422).json({ message: 'This Idempotency-Key was already used with a different request' });
+                }
+                Logger.info('Replaying cached idempotent response', { idempotencyKey: key, statusCode: stored.statusCode, source: 'redis' });
+                return replay(res, stored);
+            }
+        } catch (error) {
+            Logger.warn('Idempotency cache unavailable, using the database', { idempotencyKey: key, err: error });
+        }
+
+        // Source of truth: the durable claim
+        let claim;
+        try {
+            claim = await IdempotencyRepository.claim({
+                ...ids,
+                requestHash,
+                leaseMs: IN_PROGRESS_LEASE_SECONDS * 1000,
+                ttlMs: RESULT_TTL_SECONDS * 1000,
+            });
+        } catch (error) {
+            // Fail closed: without the store we can't promise this request runs once
+            Logger.error('Idempotency store unavailable, refusing request', { idempotencyKey: key, err: error });
+            res.set('Retry-After', '5');
+            return res.status(503).json({ message: 'Service temporarily unavailable, please retry shortly' });
+        }
+
+        if (claim.state === 'mismatch') {
+            return res.status(422).json({ message: 'This Idempotency-Key was already used with a different request' });
+        }
+        if (claim.state === 'in_progress') {
+            Logger.warn('Idempotent request already in progress', { idempotencyKey: key });
+            res.set('Retry-After', '1');
+            return res.status(409).json({ message: 'A request with this Idempotency-Key is already being processed' });
+        }
+        if (claim.state === 'completed') {
+            Logger.info('Replaying cached idempotent response', { idempotencyKey: key, statusCode: claim.responseStatus, source: 'database' });
+            return replay(res, { statusCode: claim.responseStatus, body: claim.responseBody });
+        }
+
+        // Claim won — intercept res.json to capture the response
+        const originalJson = res.json.bind(res);
+        res.json = async (body) => {
+            // Snapshot now: controllers reuse shared response objects, which another
+            // request could mutate while we await the stores below.
+            const snapshot = JSON.parse(JSON.stringify(body ?? null));
+            const statusCode = res.statusCode;
+            try {
+                if (statusCode >= 200 && statusCode < 300) {
+                    await IdempotencyRepository.complete({ ...ids, responseStatus: statusCode, responseBody: snapshot });
+                    await RedisClient.set(
+                        cacheKey,
+                        JSON.stringify({ requestHash, statusCode, body: snapshot }),
+                        'EX',
+                        RESULT_TTL_SECONDS
+                    ).catch((error) => Logger.warn('Could not cache idempotent response', { idempotencyKey: key, err: error }));
+                } else {
+                    await IdempotencyRepository.release(ids);
+                }
+            } catch (error) {
+                // The response still goes out; an unreleased claim expires with its lease
+                Logger.error('Failed to store idempotent response', { idempotencyKey: key, err: error });
+            }
+            return originalJson(snapshot);
+        };
+
+        next();
+    };
+}
+
+module.exports = idempotency;
+module.exports.hashBody = hashBody;
