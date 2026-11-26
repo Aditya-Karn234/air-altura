@@ -26,7 +26,10 @@ services:
       - mysql_data:/var/lib/mysql
       - ./docker/mysql-init.sql:/docker-entrypoint-initdb.d/mysql-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      # 127.0.0.1, not localhost: localhost uses the socket, which the image's temporary
+      # first-start server (no networking) also answers, so mysql looked healthy before
+      # other containers could connect and db-users failed on a fresh volume.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 20
