@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useLocation, useNavigate, Navigate } from 'react-router-dom';
 import { Plane, Users, Armchair, CalendarDays } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import api, { apiErrorMessage } from '../api';
+import api, { apiErrorMessage, newIdempotencyKey } from '../api';
 
 const CLASS_LABELS = {
   'economy':         'Economy',
@@ -42,7 +42,7 @@ export default function BookingPage() {
   const totalCost     = state?.totalCost     ?? pricePerSeat * travellers;
 
   // One key per booking page: a double-click or retried request creates one booking, not two
-  const [idempotencyKey]      = useState(() => crypto.randomUUID());
+  const [idempotencyKey]      = useState(newIdempotencyKey);
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState(null);
 

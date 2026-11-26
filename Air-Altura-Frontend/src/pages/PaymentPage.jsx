@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useLocation, useNavigate, useBlocker, useBeforeUnload, Navigate } from 'react-router-dom';
 import { Plane, Clock, Users, Armchair, CalendarDays } from 'lucide-react';
-import api, { apiErrorMessage } from '../api';
+import api, { apiErrorMessage, newIdempotencyKey } from '../api';
 
 const CLASS_LABELS = {
   'economy':         'Economy',
@@ -57,7 +57,7 @@ export default function PaymentPage() {
   const travellers = state?.travellers;
   const seatClass  = state?.seatClass || 'economy';
 
-  const [idempotencyKey]            = useState(() => crypto.randomUUID());
+  const [idempotencyKey]            = useState(newIdempotencyKey);
   const [loading, setLoading]       = useState(false);
   const [error, setError]           = useState(null);
   const [confirmed, setConfirmed]   = useState(false);
