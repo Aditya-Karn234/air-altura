@@ -234,7 +234,8 @@ services:
       FLIGHTS_SERVICE: http://flights-service:3000
       BOOKING_SERVICE: http://booking-service:4000
       REDIS_URL: redis://redis:6379
-      ALLOWED_ORIGIN: http://localhost:5173
+      # On a server, set PUBLIC_APP_URL in a .env file next to this one (compose reads it for ${...})
+      ALLOWED_ORIGIN: ${PUBLIC_APP_URL:-http://localhost:5173}
       WAIT_FOR: mysql:3306,redis:6379,rabbitmq:5672,flights-service:3000,booking-service:4000
       MIGRATE_CMD: npx sequelize-cli db:migrate --config src/config/database-config.js --migrations-path src/migrations --env development
       START_CMD: node src/index.js
@@ -277,7 +278,8 @@ services:
       context: .
       dockerfile: Air-Altura-Frontend/Dockerfile
       args:
-        VITE_API_URL: http://localhost:5000
+        # Built into the bundle: the gateway URL as the visitor's browser reaches it
+        VITE_API_URL: ${PUBLIC_API_URL:-http://localhost:5000}
     container_name: air-altura-frontend
     logging: *default-logging
     restart: unless-stopped
